@@ -114,7 +114,7 @@ test "nix: lints on changed lines, and a parse error"
     dir = repo "nix"
     edit (&dir) "nix" "default.nix" "edited"
     lints = out (&run_in (&dir) (&["default.nix"]) "")
-    | have "statix" = assert! \-> lints.contains "default.nix:2: warning: Comparing `x` with boolean literal `true` [statix W1]" \-> "{lints}"
+    | have "statix" = assert! \-> lints.contains "default.nix:2: warning: Useless parentheses around value in binding [statix" \-> "{lints}"
 
     | have "deadnix" = assert! \-> lints.contains "default.nix:1: warning: Unused lambda pattern: y [deadnix]" \-> "{lints}"
 

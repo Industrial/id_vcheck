@@ -26,6 +26,12 @@ in {
     pkgs.gh
     pkgs.cargo-llvm-cov
     id_vcov
+    # The checkers vcheck runs, for its tests (voltaic is not in nixpkgs;
+    # its test checks only where it is installed).
+    pkgs.deadnix
+    pkgs.ruff
+    pkgs.shellcheck
+    pkgs.statix
   ];
 
   env = {
