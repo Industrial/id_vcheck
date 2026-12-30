@@ -1,0 +1,81 @@
+-- Which lines changed: `git diff -U0` read into a map from a file (relative to
+-- the repository root) to its changed lines in the new version (pure).
+
+import std::collections::{BTreeMap, BTreeSet}
+
+@derive Debug Clone PartialEq Eq
+pub data Lines
+  = Whole
+  | Only (BTreeSet u32)
+
+pub type Changes = BTreeMap String Lines
+
+-- Whether `line` is one of `lines`.
+pub touches : &Lines -> u32 -> bool
+touches lines line =
+  | lines is Lines::Only set = set.contains (&line)
+  | _                         = true
+
+-- The new-side range of a hunk header `@@ -a,b +c,d @@`: lines c .. c+d-1. A
+-- pure deletion (d = 0) touches the lines either side of it, c and c+1.
+pub hunk : &str -> Vec u32
+hunk header =
+  Some plus = (header.split_whitespace ()).find (\w -> w.starts_with '+') else return Vec::new ()
+  spec = &plus[1..plus.len ()]
+  (start_text, count_text) = (spec.split_once ',').unwrap_or ((spec, "1"))
+  start = (start_text.parse ()).unwrap_or 0 : u32
+  count = (count_text.parse ()).unwrap_or 1 : u32
+  | count == 0 && start == 0 = ([1].to_vec ())
+  | count == 0               = ([start, start + 1].to_vec ())
+  | _          = ((start..(start + count)).collect ())
+
+-- `git diff -U0 --no-color --no-ext-diff` to the changed lines of each file
+-- still there; a deleted file has none.
+pub parse : &str -> Changes
+parse text =
+  mut out = BTreeMap::new () : Changes
+  mut file = None : Option String
+  mut it = text.lines ()
+  loop
+    Some l = it.next () else break
+    | l.starts_with "+++ " = file := target (&l[4..l.len ()])
+    | l.starts_with "@@ "  =
+      | file.as_ref () is Some f =
+        entry = (out.entry (f.clone ())).or_insert_with (\-> Lines::Only (BTreeSet::new ()))
+        | entry is Lines::Only set = set.extend (hunk l)
+  out
+
+target : &str -> Option String
+target name =
+  | name == "/dev/null"     = None
+  | name.starts_with "b/" = Some (name[2..name.len ()].to_string ())
+  | _                       = Some (name.to_string ())
+
+-- Every file in `names` (one per line) as a whole: new files.
+pub whole : &str -> Changes
+whole names = (((names.lines ()).filter (\n -> !n.is_empty ())).map (\n -> (n.to_string (), Lines::Whole))).collect ()
+
+test "hunks: a range, one line, a deletion"
+  assert_eq! \-> hunk "@@ -3,0 +4,2 @@ fn x" \-> [4, 5].to_vec ()
+  assert_eq! \-> hunk "@@ -3 +3 @@" \-> [3].to_vec ()
+  assert_eq! \-> hunk "@@ -3,2 +2,0 @@" \-> [2, 3].to_vec ()
+  assert_eq! \-> hunk "@@ -1,2 +0,0 @@" \-> [1].to_vec ()
+  none = Vec::new () : Vec u32
+  assert_eq! \-> hunk "@@ nothing @@" \-> none
+
+test "a diff to changed lines per file"
+  text = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -2 +2 @@\n-x\n+y\n@@ -9,0 +10,2 @@\n+p\n+q\ndiff --git a/gone.nix b/gone.nix\n--- a/gone.nix\n+++ /dev/null\n@@ -1,3 +0,0 @@\n"
+  c = parse text
+  assert_eq! \-> c.len () \-> 1
+  expected = Lines::Only ([2, 10, 11].into_iter ().collect ())
+  assert_eq! \-> c.get "src/a.rs" \-> Some (&expected)
+  assert! \-> touches (&expected) 10
+  assert! \-> !(touches (&expected) 3)
+  assert! \-> touches (&Lines::Whole) 3
+
+test "new files are whole"
+  c = whole "a.sh\n\nb/c.py\n"
+  assert_eq! \-> c.get "a.sh" \-> Some (&Lines::Whole)
+  assert_eq! \-> c.get "b/c.py" \-> Some (&Lines::Whole)
+  assert_eq! \-> c.len () \-> 2
+  assert_eq! \-> target "plain" \-> Some ("plain".to_string ())

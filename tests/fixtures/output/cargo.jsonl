@@ -1,0 +1,6 @@
+{"reason":"compiler-artifact"}
+not json
+{"reason":"compiler-message","message":{"level":"warning","message":"unused variable: `x`","code":{"code":"unused_variables"},"spans":[{"is_primary":false,"file_name":"src/main.rs","line_start":1},{"is_primary":true,"file_name":"src/main.rs","line_start":3}]}}
+{"reason":"compiler-message","message":{"level":"error","message":"aborting","code":null,"spans":[]}}
+{"reason":"compiler-message","message":{"level":"note","message":"n","spans":[{"is_primary":true,"file_name":"src/main.rs","line_start":3}]}}
+{"reason":"compiler-message","message":{"level":"error","message":"bad","code":null,"spans":[{"is_primary":true,"file_name":"src/main.rs","line_start":7}]}}

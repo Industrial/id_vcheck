@@ -1,8 +1,9 @@
-//! id_vtemplate (binary `vtemplate`): the id_v* repository template's program.
+//! id_vcheck (binary `vcheck`): diagnostics after each edit, without a language server.
 //!
 //! The source is Voltaic on id_effect:
-//! - `src/cli.vlt`: the command line (pure).
-//! - `src/ports.vlt`: the capabilities: stdout, stderr, the exit status.
+//! - `src/cli.vlt`, `src/diff.vlt`, `src/checks.vlt`, `src/report.vlt`, `src/hook.vlt`:
+//!   the command line, changed lines, checkers, what is new, the hook (pure).
+//! - `src/ports.vlt`: the capabilities: stdout, stderr, the exit status, the machine.
 //! - `src/app.vlt`: the program over the capabilities, tested on in-memory ones.
 //! - `src/live.vlt`: the real capabilities and the entry point.
 //!
@@ -31,4 +32,4 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(cli, ports, app, live);
+voltaic!(cli, diff, checks, report, hook, ports, app, live);

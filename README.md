@@ -1,64 +1,56 @@
-# id_vtemplate
+# id_vcheck
 
-<!-- template:start -->
-The template for `id_v*` repositories: one small tool per repository, written in
-[Voltaic](https://crates.io/crates/voltaic-driver) on
-[id_effect](https://crates.io/crates/id_effect), with a flake, a devenv, CI, a
-coverage gate and a release workflow that publishes to GitHub and crates.io.
-[equilibrium](https://github.com/Industrial/equilibrium) keeps every `id_v*`
-repository on the others' latest releases.
-
-## A new tool from the template
-
-```sh
-export GH_TOKEN=$(gh auth token --user Industrial)
-gh repo create Industrial/id_vfoo --template Industrial/id_vtemplate --public --clone
-cd id_vfoo
-bin/rename vfoo "What vfoo does, in one sentence"   # id_vtemplate/vtemplate -> id_vfoo/vfoo
-devenv test && devenv shell -- coverage             # green before the first push
-git commit -am "feat: id_vfoo from the id_v* template" && git push
-bin/onboard Industrial/id_vfoo                      # settings, topic, the main ruleset
-cd ~/.dotfiles && bin/with-devenv bin/secret-to-github crates-io-token CARGO_REGISTRY_TOKEN Industrial/id_vfoo
-```
-
-Then replace the greeting with the tool, keeping the shape: pure decisions in
-their own `.vlt` files, every effect behind a capability in `ports.vlt`, the real
-capabilities only in `live.vlt`, and the program tested on in-memory ones. Add the
-repository to `features.nix.equilibrium.repos` in nixos-dotfiles, and tag `v0.1.0`
-once CI on main is green.
-
-A template carries files only: GitHub settings, rulesets and secrets are not
-copied, which is what `bin/onboard` (idempotent) and the secret step are for.
-
-## What is in it
-
-| Path | What |
-|------|------|
-| `src/cli.vlt` | Pure: the command line |
-| `src/ports.vlt` | The capabilities: stdout, stderr, the exit status |
-| `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
-| `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |
-| `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
-| `tests/vlt/cli.vlt` | The binary itself, run by the tests |
-| `build.rs` | Compiles `src/*.vlt` and `tests/vlt/*.vlt` with Voltaic as a library |
-| `coverage.toml` | `min = 95`: the coverage gate; it only rises, nothing may be excluded |
-| `flake.nix`, `nix/package.nix` | Package (from `Cargo.lock` alone), overlay, checks; the `id_vcov` input for coverage |
-| `devenv.nix` | `check`, `check-nix`, `coverage`; `devenv test` is the CI gate |
-| `.github/workflows/ci.yml` | devenv, flake, reproduce, gitleaks, coverage |
-| `.github/workflows/publish.yml` | Tag `vX.Y.Z`: version check, GitHub Release, binary + .crate + SBOM + provenance, crates.io |
-| `.github/rulesets/main.json` | The `main` ruleset `bin/onboard` applies |
-| `bin/onboard`, `bin/rename` | Repository settings; turning the template into your tool |
-<!-- template:end -->
+`vcheck`: diagnostics after each edit, without a language server. It runs the
+checker each changed file already has, keeps only what is on lines that changed
+and was not there in the previous run, and prints one `path:line: text` line per
+diagnostic, at most 20. Made for an agent to read after every edit.
 
 ## Use
 
 ```sh
-vtemplate            # hello, world
-vtemplate ada        # hello, ada
-vtemplate --version
+vcheck                     # every file changed vs HEAD (and untracked ones)
+vcheck src/a.rs b.nix      # these files
+vcheck --all src/a.rs      # every diagnostic in them, seen before or not, any line
+vcheck hook post-tool-use  # Claude Code PostToolUse hook (JSON on stdin)
 ```
 
-With Nix: `nix run github:Industrial/id_vtemplate`. With cargo: `cargo install id_vtemplate`.
+Exit status: 0 nothing new, 1 new diagnostics, 2 a bad command line.
+
+```text
+src/main.rs:3: warning: unused variable: `x` [unused_variables]
+run.sh:2: note: Double quote to prevent globbing and word splitting. [SC2086]
+default.nix:2: error: syntax error, unexpected end of file
+```
+
+| Files | Checker |
+|-------|---------|
+| `*.rs` | `cargo check --message-format=json --all-targets` in the owning crate (incremental) |
+| `*.vlt` in a crate | `voltaic cargo-check --json --all-targets`: Rust and Voltaic in one run, mapped onto `.vlt` lines |
+| `*.vlt` outside a crate | `voltaic check --json` |
+| `*.nix` | `nix-instantiate --parse`, then `statix` and `deadnix` |
+| `*.sh`, `*.bash` | `shellcheck -f gcc` |
+| `*.py` | `ruff check` |
+
+- Each checker runs under `systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0`,
+  four at a time. A checker that is not installed is said once per repository, not an error.
+- Only lines from `git diff -U0 HEAD` count, and every line of an untracked file. A Nix
+  parse error counts wherever the parser stopped. Outside a repository every line counts.
+- "New" means not in the previous run of that file; a diagnostic is known by its file and
+  text, so an edit above it does not bring it back. State: `$XDG_STATE_HOME/vcheck/`.
+
+## The hook
+
+```json
+{"hooks": {"PostToolUse": [{"matcher": "Edit|Write|MultiEdit|mcp__vedit__.*",
+  "hooks": [{"type": "command", "command": "vcheck hook post-tool-use", "timeout": 15}]}]}}
+```
+
+The hook starts `vcheck --report-to DIR FILES` on its own and waits for it up to
+`VCHECK_BUDGET_MS` (default 8000). If it ends in time, its report is the hook's
+`additionalContext`; if not, the context says `vcheck: still checking FILE`, and the
+report comes with the next edit's hook. Nothing new: no output at all.
+
+With Nix: `nix run github:Industrial/id_vcheck`. With cargo: `cargo install id_vcheck`.
 
 ## Development
 
@@ -68,6 +60,9 @@ devenv shell -- check-nix   # alejandra, nix flake check
 devenv shell -- coverage    # cargo llvm-cov, then id_vcov check against coverage.toml
 devenv test                 # check and check-nix: the CI gate
 ```
+
+The tests run the binary on a git repository per language made from
+`tests/fixtures/`; a test whose checker is not installed checks what it can.
 
 ## License
 

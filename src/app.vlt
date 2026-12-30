@@ -1,45 +1,273 @@
--- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- The program over the capabilities in `ports.vlt`. What it decides is in the
+-- pure modules (cli, diff, checks, report, hook); this file is the order of
+-- the effects, and the tests below run it whole on an in-memory machine.
+--
+--   vcheck [PATHS]   git root → changed lines → crates, programs, state →
+--                    checkers (4 at a time, each in a 4 GB scope) → the report
+--   vcheck hook post-tool-use
+--                    the edited files → `vcheck --report-to DIR FILES` started
+--                    on its own and waited for up to the budget → every report
+--                    in DIR, this one and any a slower run left, as context
 
-import id_effect::{Effect, Need, Never, need}
+import std::collections::{BTreeMap, BTreeSet}
+import std::sync::Arc
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import id_effect::{Effect, Need, Never, Stream, need, succeed}
+
+import crate::checks::{Cmd, Diag, Job, Output, Parser, Plan, diags, manifests, parent, plan, scoped, wanted}
+import crate::cli::{Check, Command, USAGE, parse_args}
+import crate::diff::{Lines, parse, whole}
+import crate::hook::{absolute, answer, edited}
+import crate::ports::{AppEnv, Exit, Stderr, Stdout, System}
+import crate::report::{State, done_dir, fresh, from_json, in_files, notes, on_changed, relative, render, state_file, to_json}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
+-- Checkers in flight at once.
+pub const PARALLEL : usize = 4
+
+-- What the program knows of where it runs.
+@derive Debug Clone PartialEq Eq
+pub data Context
+  pub cwd    String
+  -- $XDG_STATE_HOME/vcheck
+  pub state  String
+  -- This program, for the hook to start.
+  pub exe    String
+  -- How long the hook waits for a check, in milliseconds.
+  pub budget u64
+
+-- What to print on stdout and stderr, and the exit status.
 @derive Debug Clone PartialEq Eq
 pub data Outcome
   pub output String
   pub error  String
   pub code   u8
 
-done : String -> Outcome
-done output = Outcome {
+said : String -> u8 -> Outcome
+said output code = Outcome {
   output,
   error = String::new (),
-  code = 0,
+  code,
 }
 
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vtemplate {VERSION}\n"
+-- The files and lines a run is about.
+@derive Debug Clone PartialEq Eq
+pub data Scope
+  -- The repository's root, or the working directory outside one.
+  pub base    String
+  pub files   (Vec String)
+  pub changed (BTreeMap String Lines)
+  -- What was asked for.
+  pub check   Check
+
+pub git : &str -> &[&str] -> Cmd
+git dir args = Cmd {
+  program = "git".to_string (),
+  args = (args.iter ().map (\a -> a.to_string ())).collect (),
+  dir = dir.to_string (),
+}
+
+-- What a program printed, when it succeeded.
+ok_out : Option Output -> Option String
+ok_out o = (o.filter (\x -> x.code == 0)).map (\x -> x.out)
+
+root_of : Arc System -> String -> Effect (Option String) Never
+root_of s dir = (s.inner.run (git (&dir) (&["rev-parse", "--show-toplevel"]))).map (\o -> ((ok_out o).map (\t -> t.trim ().to_string ())).filter (\t -> !t.is_empty ()))
+
+run_all : Arc System -> Vec Cmd -> Effect (Vec (Option Output)) Never
+run_all s cmds = ((Stream::from_iterable cmds).map_effect_par PARALLEL (move \c -> s.inner.run c)).run_collect ()
+
+existing : Arc System -> Vec String -> Effect (BTreeSet String) Never
+existing s paths =
+  kept = (Stream::from_iterable paths).map_effect (move \p -> (s.inner.exists (p.clone ())).map (move \yes -> (p, yes)))
+  (kept.run_collect ()).map (\all -> ((all.into_iter ().filter (\(_, yes) -> *yes)).map (\(p, _) -> p)).collect ())
+
+on_path : Arc System -> BTreeSet String -> Effect (BTreeSet String) Never
+on_path s tools =
+  kept = (Stream::from_iterable tools).map_effect (move \t -> (s.inner.which (t.clone ())).map (move \yes -> (t, yes)))
+  (kept.run_collect ()).map (\all -> ((all.into_iter ().filter (\(_, yes) -> *yes)).map (\(t, _) -> t)).collect ())
+
+-- The scope outside a repository: the files named, every line of them.
+pub loose : &Context -> &Check -> Scope
+loose ctx c =
+  files = ((c.paths.iter ()).map (\p -> absolute (&ctx.cwd) p)).collect () : Vec String
+  Scope {
+    base = ctx.cwd.clone (),
+    check = c.clone (),
+    changed = ((files.iter ()).map (\f -> (f.clone (), Lines::Whole))).collect (),
+    files,
+  }
+
+-- The scope in the repository at `root`, from `git diff -U0 HEAD` and the
+-- untracked files: the files named, or every changed one.
+pub scope : &Context -> &Check -> &str -> Option Output -> Option Output -> Scope
+scope ctx c root diffed untracked =
+  named = ((c.paths.iter ()).map (\p -> absolute (&ctx.cwd) p)).collect () : Vec String
+  prefix = "{root}/"
+  mut changed = BTreeMap::new () : BTreeMap String Lines
+  -- No HEAD yet: every named file is new.
+  | ok_out diffed is Some text = changed.extend ((parse (&text)).into_iter ().map (\(k, v) -> (prefix.clone () + (&k), v)))
+  | _                          = changed.extend ((named.iter ()).map (\f -> (f.clone (), Lines::Whole)))
+  changed.extend ((whole (&(ok_out untracked).unwrap_or_default ())).into_iter ().map (\(k, v) -> (prefix.clone () + (&k), v)))
+  files =
+    | named.is_empty () = (changed.keys ()).cloned ().collect ()
+    | _                 = named
+  Scope {
+    base = root.to_string (),
+    check = c.clone (),
+    files,
+    changed,
+  }
+
+observe : Arc System -> Context -> Check -> Effect Scope Never
+observe s ctx c =
+  t = Arc::clone (&s)
+  (root_of s (ctx.cwd.clone ())).flat_map (move \root -> in_repo t ctx c root)
+
+in_repo : Arc System -> Context -> Check -> Option String -> Effect Scope Never
+in_repo s ctx c root =
+  | root is Some r =
+    named = ((c.paths.iter ()).map (\p -> absolute (&ctx.cwd) p)).collect () : Vec String
+    mut diff = ["-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "HEAD", "--"].to_vec ()
+    mut others = ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "--full-name", "--"].to_vec ()
+    diff.extend ((named.iter ()).map (\g -> g.as_str ()))
+    others.extend ((named.iter ()).map (\g -> g.as_str ()))
+    cmds = [git (&r) (&diff), git (&r) (&others)].to_vec ()
+    (run_all s cmds).map (move \outs -> scope (&ctx) (&c) (&r) (outs[0].clone ()) (outs[1].clone ()))
+  | _              = succeed (loose (&ctx) (&c))
+
+-- `vcheck [--all] [PATHS]`.
+pub check_with : Arc System -> Context -> Check -> Effect Outcome Never
+check_with s ctx c =
+  t = Arc::clone (&s)
+  (observe s (ctx.clone ()) c).flat_map (move \sc -> gather t ctx sc)
+
+gather : Arc System -> Context -> Scope -> Effect Outcome Never
+gather s ctx sc =
+  | sc.files.is_empty () = succeed (said (String::new ()) 0)
+  | _                    =
+    t = Arc::clone (&s)
+    u = Arc::clone (&s)
+    v = Arc::clone (&s)
+    file = state_file (&ctx.state) (&sc.base)
+    wants = manifests (&sc.files) (&sc.base)
+    tools = wanted (&sc.files)
+    (existing s wants).flat_map (move \found -> (on_path t tools).flat_map (move \have -> (u.inner.read file).flat_map (move \text -> execute v ctx sc found have (from_json (&text.unwrap_or_default ())))))
+
+execute : Arc System -> Context -> Scope -> BTreeSet String -> BTreeSet String -> State -> Effect Outcome Never
+execute s ctx sc found have before =
+  p = plan (&sc.files) (&sc.base) (&found) (&have)
+  systemd = have.contains "systemd-run"
+  cmds = ((p.jobs.iter ()).map (\j -> scoped systemd (j.cmd.clone ()))).collect () : Vec Cmd
+  t = Arc::clone (&s)
+  (run_all s cmds).flat_map (move \outs -> finish t ctx (conclude (&sc) (&p) systemd (&before) (&outs)) sc)
+
+-- What the checkers said, decided: the report, the exit status, the state after.
+pub conclude : &Scope -> &Plan -> bool -> &State -> &[Option Output] -> (String, u8, State)
+conclude sc p systemd before outs =
+  heard_all = ((p.jobs.iter ().zip (outs.iter ())).map (\(j, o) -> (j.parser, heard j o))).collect () : Vec (Parser, Vec Diag)
+  -- A file that does not parse is said wherever the parser stopped: often the
+  -- end, after the lines that changed.
+  blocking = (((heard_all.iter ()).filter (\(k, _) -> *k == Parser::NixParse)).flat_map (\(_, ds) -> ds.clone ())).collect () : Vec Diag
+  rest = (((heard_all.into_iter ()).filter (\(k, _) -> *k != Parser::NixParse)).flat_map (\(_, ds) -> ds)).collect () : Vec Diag
+  mut found = on_changed rest (&sc.changed) sc.check.all
+  found.extend (in_files blocking (&sc.changed))
+  mut missing = p.missing.clone ()
+  | !systemd = missing.insert ("systemd-run".to_string ())
+  shown_all = on_changed found (&sc.changed) true
+  (new, next) = fresh before (&sc.files) (shown_all.clone ())
+  shown =
+    | sc.check.all = shown_all
+    | _            = new
+  (notes_said, last) = notes (&next) (&missing)
+  code =
+    | shown.is_empty () = 0
+    | _                 = 1
+  (render (&sc.base) (&notes_said) (&shown), code, last)
+
+finish : Arc System -> Context -> (String, u8, State) -> Scope -> Effect Outcome Never
+finish s ctx concluded sc =
+  (text, code, last) = concluded
+  t = Arc::clone (&s)
+  saved = s.inner.write (state_file (&ctx.state) (&sc.base)) (to_json (&last))
+  | sc.check.report_to is Some dir = saved.flat_map (move \_ -> leave t dir text)
+  | _                              = saved.map (move \_ -> said text code)
+
+heard : &Job -> &Option Output -> Vec Diag
+heard j o =
+  | o is Some out = diags j out
+  | _             = Vec::new ()
+
+-- The report of a background run, left for the hook.
+leave : Arc System -> String -> String -> Effect Outcome Never
+leave s dir text =
+  | text.is_empty () = succeed (said (String::new ()) 0)
+  | _                =
+    t = Arc::clone (&s)
+    (s.inner.stamp ()).flat_map (move \name -> (t.inner.write ("{dir}/{name}.txt") text).map (\_ -> said (String::new ()) 0))
+
+-- Every report in `dir`, read and removed, oldest first.
+taken : Arc System -> String -> Effect (Vec String) Never
+taken s dir =
+  t = Arc::clone (&s)
+  (s.inner.list dir).flat_map (move \names -> ((Stream::from_iterable names).map_effect (move \n -> take_one (Arc::clone (&t)) n)).run_collect ())
+
+take_one : Arc System -> String -> Effect String Never
+take_one s path =
+  t = Arc::clone (&s)
+  (s.inner.read (path.clone ())).flat_map (move \text -> (t.inner.remove path).map (move \_ -> text.unwrap_or_default ()))
+
+-- `vcheck hook post-tool-use`.
+pub hook_with : Arc System -> Context -> Effect Outcome Never
+hook_with s ctx =
+  t = Arc::clone (&s)
+  (s.inner.stdin ()).flat_map (move \payload -> on_edit t ctx (edited (&payload)))
+
+on_edit : Arc System -> Context -> Option crate::hook::Edited -> Effect Outcome Never
+on_edit s ctx e =
+  | e is Some ed =
+    dir = parent (&ed.paths[0])
+    t = Arc::clone (&s)
+    (root_of s (dir.clone ())).flat_map (move \root -> background t ctx ed (root.unwrap_or dir))
+  | _            = succeed (said (String::new ()) 0)
+
+background : Arc System -> Context -> crate::hook::Edited -> String -> Effect Outcome Never
+background s ctx ed base =
+  done = done_dir (&ctx.state) (&base)
+  mut args = ["--report-to".to_string (), done.clone ()].to_vec ()
+  args.extend (ed.paths.iter ().cloned ())
+  cmd = Cmd {
+    program = ctx.exe.clone (),
+    args,
+    dir = parent (&ed.paths[0]),
+  }
+  t = Arc::clone (&s)
+  (s.inner.detach cmd ctx.budget).flat_map (move \ended -> (taken t done).map (move \reports -> said (answer (&context (&base) (&ed.paths) ended (&reports))) 0))
+
+-- The hook's context: the reports, and a word when this check is not done yet.
+pub context : &str -> &[String] -> bool -> &[String] -> String
+context base paths ended reports =
+  mut text = reports.concat ()
+  | !ended =
+    names = ((paths.iter ()).map (\p -> relative base p)).collect () : Vec String
+    list = names.join ", "
+    text.push_str (&"vcheck: still checking {list}; the result comes with the next edit\n")
+  text
 
 -- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
-outcome args =
-  parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
+pub decide : Arc System -> Context -> Vec String -> Effect Outcome Never
+decide s ctx args =
+  parsed = parse_args (&args)
+  | parsed is Ok (Command::Help)    = succeed (said "{USAGE}\n" 0)
+  | parsed is Ok (Command::Version) = succeed (said "vcheck {VERSION}\n" 0)
+  | parsed is Ok (Command::Hook)    = hook_with s ctx
+  | parsed is Ok (Command::Run c)   = check_with s ctx c
+  | parsed is Err why                = succeed (Outcome {
     output = String::new (),
-    error = "vtemplate: {why}\n{USAGE}\n",
+    error = "vcheck: {why}\n{USAGE}\n",
     code = 2,
-  }
+  })
 
 say : String -> Effect () Never AppEnv
 say text =
@@ -56,25 +284,24 @@ exit_with code =
   exit : Need Exit = need ()
   exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
--- Print, then set the status.
-pub program : Vec String -> Effect () Never AppEnv
-program args =
-  o = outcome (&args)
-  code  = o.code
-  error = o.error
-  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
+-- Decide, print, then set the status.
+pub program : Context -> Vec String -> Effect () Never AppEnv
+program ctx args =
+  sys : Need System = need ()
+  decided = sys.flat_map (move \s -> (decide s ctx args).any_env ())
+  decided.flat_map (move \o -> ((say o.output).flat_map (move \_ -> warn o.error)).flat_map (move \_ -> exit_with o.code))
 
 -- In-memory capabilities: printers and an exit status that record what they
--- were given.
+-- were given, and a machine of files and scripted programs.
 
 @cfg test
-import std::sync::{Arc, Mutex, PoisonError}
+import std::sync::Mutex
 
 @cfg test
 import id_effect::{Layer, run_test, sync}
 
 @cfg test
-import crate::ports::{Exiting, Printer, env}
+import crate::ports::{Exiting, Machine, Printer, env}
 
 @cfg test
 data Recorder
@@ -85,7 +312,14 @@ instance Printer Recorder
   print : &Self -> String -> Effect () Never
   print it text =
     kept = Arc::clone $ &it.text
-    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
+    sync $ move \-> (lock (&kept)).push_str (&text)
+
+rust """
+  #[cfg(test)]
+  fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+      m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+"""
 
 @cfg test
 data StatusRecorder
@@ -101,21 +335,155 @@ instance Exiting StatusRecorder
 @cfg test
 store : &Mutex (Option u8) -> u8 -> ()
 store cell code =
-  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
+  mut held = lock cell
   *held := Some code
   ()
 
--- What a run printed and the status it set.
-@derive Debug Clone PartialEq Eq
+-- A machine: files in a map, programs answered from a script by their
+-- command line (`DIR$ PROGRAM ARGS`), everything run kept in a log.
 @cfg test
+@derive Clone Default
+data Fake
+  files   (Arc (Mutex (BTreeMap String String)))
+  script  (Arc (Mutex (BTreeMap String Output)))
+  log     (Arc (Mutex (Vec String)))
+  tools   (BTreeSet String)
+  input   String
+  -- Whether a detached run ends within the budget, and the report it leaves.
+  ends    bool
+  leaves  (Option (String, String))
+
+@cfg test
+line_of : &Cmd -> String
+line_of c = (c.dir.clone ()) + "$ " + (&c.program) + " " + (&c.args.join " ")
+
+@cfg test
+instance Machine Fake
+  run : &Self -> Cmd -> Effect (Option Output) Never
+  run it c =
+    f = it.clone ()
+    sync $ move \-> f.ran (&c)
+
+  which : &Self -> String -> Effect bool Never
+  which it name =
+    yes = it.tools.contains (&name)
+    sync $ move \-> yes
+
+  exists : &Self -> String -> Effect bool Never
+  exists it path =
+    f = it.clone ()
+    sync $ move \-> (lock (&f.files)).contains_key (&path)
+
+  read : &Self -> String -> Effect (Option String) Never
+  read it path =
+    f = it.clone ()
+    sync $ move \-> ((lock (&f.files)).get (&path)).cloned ()
+
+  write : &Self -> String -> String -> Effect () Never
+  write it path text =
+    f = it.clone ()
+    sync $ move \-> f.put (&path) (&text)
+
+  remove : &Self -> String -> Effect () Never
+  remove it path =
+    f = it.clone ()
+    sync $ move \-> f.gone (&path)
+
+  list : &Self -> String -> Effect (Vec String) Never
+  list it dir =
+    f = it.clone ()
+    prefix = "{dir}/"
+    sync $ move \-> f.under (&prefix)
+
+  stdin : &Self -> Effect String Never
+  stdin it =
+    text = it.input.clone ()
+    sync $ move \-> text
+
+  stamp : &Self -> Effect String Never
+  stamp it =
+    f = it.clone ()
+    sync $ move \-> f.count ()
+
+  detach : &Self -> Cmd -> u64 -> Effect bool Never
+  detach it c ms =
+    f = it.clone ()
+    sync $ move \-> f.started (&c) ms
+
+@cfg test
+instance Fake
+  ran : &Self -> &Cmd -> Option Output
+  ran it c =
+    line = line_of c
+    (lock (&it.log)).push (line.clone ())
+    scripted = ((lock (&it.script)).get (&line)).cloned ()
+    | scripted is Some o     = Some o
+    | c.program == "missing" = None
+    | _                      = Some (Output {
+      code = 0,
+      out = String::new (),
+      err = String::new (),
+    })
+
+  put : &Self -> &str -> &str -> ()
+  put it path text =
+    (lock (&it.files)).insert (path.to_string ()) (text.to_string ())
+    ()
+
+  gone : &Self -> &str -> ()
+  gone it path =
+    (lock (&it.files)).remove path
+    ()
+
+  under : &Self -> &str -> Vec String
+  under it prefix = (((lock (&it.files)).keys ()).filter (\k -> k.starts_with prefix)).cloned ().collect ()
+
+  count : &Self -> String
+  count it =
+    n = (lock (&it.log)).len ()
+    "{n}"
+
+  started : &Self -> &Cmd -> u64 -> bool
+  started it c ms =
+    line = line_of c
+    (lock (&it.log)).push ("detach {ms}: {line}")
+    | it.leaves.as_ref () is Some (path, text) = it.put path text
+    it.ends
+
+  says : &Self -> &str -> &str -> i32 -> &str -> &str -> ()
+  says it dir line code out err =
+    (lock (&it.script)).insert ("{dir}$ {line}") (Output {
+      code,
+      out = out.to_string (),
+      err = err.to_string (),
+    })
+    ()
+
+-- A fresh machine (a function, so that clippy sees no default assigned to).
+@cfg test
+fake : Fake
+fake = Fake::default ()
+
+-- What a run printed and the status it set.
+@cfg test
+@derive Debug Clone PartialEq Eq
 data Ran
   out  String
   err  String
   code (Option u8)
 
 @cfg test
-ran : &[&str] -> Ran
-ran args =
+test_context : Context
+test_context = Context {
+  cwd = "/r".to_string (),
+  state = "/s".to_string (),
+  exe = "/bin/vcheck".to_string (),
+  budget = 50,
+}
+
+@cfg test
+ran : &Fake -> &[&str] -> Ran
+ran machine args =
   out  = Arc::new $ Mutex::new $ String::new ()
   err  = Arc::new $ Mutex::new $ String::new ()
   code = Arc::new $ Mutex::new None
@@ -134,29 +502,176 @@ ran args =
       code = Arc::clone $ &code,
     }),
   }
-  layer = Layer::succeed $ env printed warned status
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
+  sys = System {
+    inner = Arc::new (machine.clone ()),
+  }
+  layer = Layer::succeed $ env printed warned status sys
+  _exit = run_test $ (program (test_context ()) ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
   Ran {
-    out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
-    err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
-    code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
+    out = (lock (&out)).clone (),
+    err = (lock (&err)).clone (),
+    code = *(lock (&code)),
   }
 
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
-  assert_eq! \-> r.code \-> Some 0
+@cfg test
+fixture : &str -> String
+fixture name =
+  dir = env! \-> "CARGO_MANIFEST_DIR"
+  (std::fs::read_to_string ("{dir}/tests/fixtures/output/{name}")).expect "a fixture"
 
-test "help and version print and exit 0"
-  help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vtemplate" \-> "{help.out}"
-  assert_eq! \-> help.code \-> Some 0
-  version = ran (&["--version"])
-  assert_eq! \-> version.out \-> format! \-> "vtemplate {VERSION}\n"
+@cfg test
+tools : &[&str] -> BTreeSet String
+tools xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
 
-test "a bad command line exits 2 with the usage on stderr"
-  r = ran (&["--loud"])
+@cfg test
+const SCOPE : &str = "systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0 -- "
+
+-- A repository at /r: src/main.rs changed on line 3, n.sh new, a crate at /r.
+@cfg test
+repo : &[&str] -> Fake
+repo have =
+  mut f = fake ()
+  f.tools := tools have
+  f.put "/r/Cargo.toml" "[package]"
+  f.says "/r" "git rev-parse --show-toplevel" 0 "/r\n" ""
+  f.says "/r" "git -c core.quotePath=false diff -U0 --no-color --no-ext-diff HEAD --" 0 "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -2,0 +3 @@\n+    let x = 1;\n" ""
+  f.says "/r" "git -c core.quotePath=false ls-files --others --exclude-standard --full-name --" 0 "n.sh\n" ""
+  cargo = fixture "cargo.jsonl"
+  shell = "n.sh:2:6: note: Double quote to prevent globbing. [SC2086]\n"
+  f.says "/r" "cargo check --message-format=json --all-targets --quiet" 0 (&cargo) ""
+  f.says "/r" "shellcheck -f gcc /r/n.sh" 1 shell ""
+  f.says "/r" (&(SCOPE.to_string () + "cargo check --message-format=json --all-targets --quiet")) 0 (&cargo) ""
+  f.says "/r" (&(SCOPE.to_string () + "shellcheck -f gcc /r/n.sh")) 1 shell ""
+  f
+
+test "new diagnostics on changed lines, then nothing new"
+  f = repo (&["cargo", "shellcheck", "systemd-run"])
+  first = ran (&f) (&[])
+  assert_eq! \-> first.out \-> "n.sh:2: note: Double quote to prevent globbing. [SC2086]\nsrc/main.rs:3: warning: unused variable: `x` [unused_variables]\n"
+  assert_eq! \-> first.code \-> Some 1
+  assert! \-> (lock (&f.files)).contains_key "/s/%r.json"
+  again = ran (&f) (&[])
+  assert_eq! \-> again.out \-> ""
+  assert_eq! \-> again.code \-> Some 0
+  every = ran (&f) (&["--all"])
+  assert_eq! \-> every.out.lines ().count () \-> 3
+
+test "a missing checker is said once, and systemd-run's absence too"
+  f = repo (&["cargo"])
+  f.says "/r" "git -c core.quotePath=false diff -U0 --no-color --no-ext-diff HEAD -- /r/n.sh /r/src/main.rs" 0 "+++ b/src/main.rs\n@@ -2,0 +3 @@\n" ""
+  first = ran (&f) (&["n.sh", "src/main.rs"])
+  assert_eq! \-> first.out \-> "vcheck: shellcheck is not available; what it checks is skipped (said once)\nvcheck: systemd-run is not available; what it checks is skipped (said once)\nsrc/main.rs:3: warning: unused variable: `x` [unused_variables]\n"
+  again = ran (&f) (&["n.sh"])
+  assert_eq! \-> again.out \-> ""
+
+test "outside a repository every line of the files named counts"
+  mut f = fake ()
+  f.tools := tools (&["shellcheck", "systemd-run"])
+  f.says "/r" "git rev-parse --show-toplevel" 128 "" "fatal: not a git repository"
+  f.says "/r" (&(SCOPE.to_string () + "shellcheck -f gcc /r/a.sh")) 1 "a.sh:9:1: warning: w [SC1]\n" ""
+  r = ran (&f) (&["a.sh"])
+  assert_eq! \-> r.out \-> "a.sh:9: warning: w [SC1]\n"
+  nothing = ran (&f) (&[])
+  assert_eq! \-> nothing.out \-> ""
+  assert_eq! \-> nothing.code \-> Some 0
+
+test "a repository without HEAD: the files named are new"
+  f = repo (&["shellcheck", "systemd-run"])
+  f.says "/r" "git -c core.quotePath=false diff -U0 --no-color --no-ext-diff HEAD -- /r/a.sh" 128 "" "fatal: bad revision 'HEAD'"
+  f.says "/r" (&(SCOPE.to_string () + "shellcheck -f gcc /r/a.sh")) 1 "a.sh:9:1: warning: w [SC1]\n" ""
+  assert_eq! \-> (ran (&f) (&["a.sh"])).out \-> "a.sh:9: warning: w [SC1]\n"
+
+test "a parse error is said wherever it is; a checker that cannot start says nothing"
+  f = repo (&["nix-instantiate", "systemd-run"])
+  f.says "/r" "git -c core.quotePath=false diff -U0 --no-color --no-ext-diff HEAD -- /r/a.nix" 0 "+++ b/a.nix\n@@ -1 +1 @@\n" ""
+  f.says "/r" (&(SCOPE.to_string () + "nix-instantiate --parse /r/a.nix")) 1 "" "error: syntax error, unexpected end of file\n       at /r/a.nix:2:1:\n"
+  r = ran (&f) (&["a.nix"])
+  assert! \-> r.out.ends_with "a.nix:2: error: syntax error, unexpected end of file\n" \-> "{r.out}"
+  g = repo (&["shellcheck", "systemd-run"])
+  g.says "/r" (&(SCOPE.to_string () + "shellcheck -f gcc /r/n.sh")) 0 "" ""
+  assert_eq! \-> (ran (&g) (&["n.sh"])).out \-> ""
+  h = repo (&["ruff", "systemd-run"])
+  h.says "/r" "git -c core.quotePath=false ls-files --others --exclude-standard --full-name -- /r/p.py" 0 "p.py\n" ""
+  h.says "/r" (&(SCOPE.to_string () + "ruff check --output-format json --no-cache /r/p.py")) 1 "garbage" ""
+  assert_eq! \-> (ran (&h) (&["p.py"])).out \-> ""
+
+test "--report-to leaves the report in a file and prints nothing"
+  f = repo (&["cargo", "systemd-run"])
+  f.says "/r" "git -c core.quotePath=false diff -U0 --no-color --no-ext-diff HEAD -- /r/src/main.rs" 0 "+++ b/src/main.rs\n@@ -2,0 +3 @@\n" ""
+  r = ran (&f) (&["--report-to", "/s/%r.done", "src/main.rs"])
   assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vtemplate: no option named --loud\nusage:" \-> "{r.err}"
-  assert_eq! \-> r.code \-> Some 2
+  assert_eq! \-> r.code \-> Some 0
+  left = f.under "/s/%r.done/"
+  assert_eq! \-> left.len () \-> 1
+  text = ((lock (&f.files)).get (&left[0])).cloned ()
+  assert_eq! \-> text \-> Some ("src/main.rs:3: warning: unused variable: `x` [unused_variables]\n".to_string ())
+  quiet = ran (&f) (&["--report-to", "/s/%r.done", "src/main.rs"])
+  assert_eq! \-> quiet.out \-> ""
+  assert_eq! \-> (f.under "/s/%r.done/").len () \-> 1
+
+@cfg test
+hook_input : &str -> &str -> String
+hook_input tool path =
+  mut input = serde_json::Map::new ()
+  input.insert ("file_path".to_string ()) (serde_json::Value::from path)
+  mut call = serde_json::Map::new ()
+  call.insert ("tool_name".to_string ()) (serde_json::Value::from tool)
+  call.insert ("cwd".to_string ()) (serde_json::Value::from "/r")
+  call.insert ("tool_input".to_string ()) (serde_json::Value::Object input)
+  (serde_json::Value::Object call).to_string ()
+
+@cfg test
+context_of : &str -> String
+context_of said =
+  v = (serde_json::from_str said).expect "json" : serde_json::Value
+  ((v["hookSpecificOutput"]["additionalContext"].as_str ()).unwrap_or "").to_string ()
+
+test "the hook: a check that ends in time"
+  mut f = repo (&[])
+  f.input := hook_input "Edit" "/r/src/main.rs"
+  f.ends := true
+  f.says "/r/src" "git rev-parse --show-toplevel" 0 "/r\n" ""
+  f.leaves := Some (("/s/%r.done/1.txt".to_string (), "src/main.rs:3: warning: w\n".to_string ()))
+  f.put "/s/%r.done/0.txt" "a.sh:1: warning: older\n"
+  r = ran (&f) (&["hook", "post-tool-use"])
+  assert_eq! \-> context_of (&r.out) \-> "a.sh:1: warning: older\nsrc/main.rs:3: warning: w"
+  assert_eq! \-> r.code \-> Some 0
+  log = (lock (&f.log)).clone ()
+  assert! \-> log.contains (&"detach 50: /r/src$ /bin/vcheck --report-to /s/%r.done /r/src/main.rs".to_string ()) \-> "{log:?}"
+  assert! \-> (f.under "/s/%r.done/").is_empty ()
+
+test "the hook: a check that runs long says so"
+  mut f = repo (&[])
+  f.input := hook_input "Write" "/r/src/main.rs"
+  f.says "/r/src" "git rev-parse --show-toplevel" 0 "/r\n" ""
+  r = ran (&f) (&["hook", "post-tool-use"])
+  assert_eq! \-> context_of (&r.out) \-> "vcheck: still checking src/main.rs; the result comes with the next edit"
+
+test "the hook: nothing for other tools, or when all is well"
+  mut f = repo (&[])
+  f.input := hook_input "Read" "/r/src/main.rs"
+  assert_eq! \-> (ran (&f) (&["hook", "post-tool-use"])).out \-> ""
+  mut g = repo (&[])
+  g.input := hook_input "Edit" "/elsewhere/x.rs"
+  g.ends := true
+  assert_eq! \-> (ran (&g) (&["hook", "post-tool-use"])).out \-> ""
+  log = (lock (&g.log)).clone ()
+  assert! \-> log.contains (&"detach 50: /elsewhere$ /bin/vcheck --report-to /s/%elsewhere.done /elsewhere/x.rs".to_string ()) \-> "{log:?}"
+
+test "help, version and a bad command line"
+  f = Fake::default ()
+  help = ran (&f) (&["--help"])
+  assert! \-> help.out.starts_with "usage: vcheck" \-> "{help.out}"
+  assert_eq! \-> help.code \-> Some 0
+  version = ran (&f) (&["--version"])
+  assert_eq! \-> version.out \-> format! \-> "vcheck {VERSION}\n"
+  bad = ran (&f) (&["--loud"])
+  assert_eq! \-> bad.out \-> ""
+  assert! \-> bad.err.starts_with "vcheck: no option named --loud\nusage:" \-> "{bad.err}"
+  assert_eq! \-> bad.code \-> Some 2
+  gone = Cmd {
+    program = "missing".to_string (),
+    args = Vec::new (),
+    dir = "/".to_string (),
+  }
+  assert_eq! \-> f.ran (&gone) \-> None

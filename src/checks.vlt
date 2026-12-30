@@ -1,0 +1,492 @@
+-- Which checker runs on which file, how it is started, and what its output
+-- means (pure). Every diagnostic comes out as a `Diag`: an absolute path, a
+-- line, and `severity: message [code]`.
+
+import std::collections::{BTreeMap, BTreeSet}
+
+import serde_json::Value
+
+@derive Debug Clone PartialEq Eq PartialOrd Ord
+pub data Diag
+  pub path String
+  pub line u32
+  pub text String
+
+@derive Debug Clone PartialEq Eq
+pub data Cmd
+  pub program String
+  pub args    (Vec String)
+  pub dir     String
+
+@derive Debug Clone PartialEq Eq
+pub data Output
+  pub code i32
+  pub out  String
+  pub err  String
+
+@derive Debug Clone Copy PartialEq Eq
+pub data Parser
+  = Cargo
+  | Voltaic
+  | NixParse
+  | Statix
+  | Deadnix
+  | Shellcheck
+  | Ruff
+
+@derive Debug Clone PartialEq Eq
+pub data Job
+  pub parser Parser
+  pub cmd    Cmd
+  pub files  (Vec String)
+
+@derive Debug Clone Copy PartialEq Eq
+pub data Kind
+  = Rust
+  | Vlt
+  | Nix
+  | Shell
+  | Python
+  | Other
+
+pub kind_of : &str -> Kind
+kind_of path =
+  | path.ends_with ".rs"                            = Kind::Rust
+  | path.ends_with ".vlt" || path.ends_with ".vlt.md" = Kind::Vlt
+  | path.ends_with ".nix"                           = Kind::Nix
+  | path.ends_with ".sh" || path.ends_with ".bash"  = Kind::Shell
+  | path.ends_with ".py"                            = Kind::Python
+  | _                                               = Kind::Other
+
+-- The programs a kind of file is checked with.
+pub tools_for : Kind -> Vec &'static str
+tools_for kind =
+  | kind == Kind::Rust   = ["cargo"].to_vec ()
+  | kind == Kind::Vlt    = ["voltaic", "cargo"].to_vec ()
+  | kind == Kind::Nix    = ["nix-instantiate", "statix", "deadnix"].to_vec ()
+  | kind == Kind::Shell  = ["shellcheck"].to_vec ()
+  | kind == Kind::Python = ["ruff"].to_vec ()
+  | _                    = Vec::new ()
+
+-- Every program the files need, and systemd-run, which starts them.
+pub wanted : &[String] -> BTreeSet String
+wanted files =
+  mut out = BTreeSet::new () : BTreeSet String
+  out.insert ("systemd-run".to_string ())
+  mut it = files.iter ()
+  loop
+    Some f = it.next () else break
+    out.extend ((tools_for (kind_of f)).into_iter ().map (\t -> t.to_string ()))
+  out
+
+pub parent : &str -> String
+parent path =
+  | path.rfind '/' is Some 0 = "/".to_string ()
+  | path.rfind '/' is Some i = path[0..i].to_string ()
+  | _                        = ".".to_string ()
+
+-- The directories a crate owning `file` can be in: its own up to `root`.
+pub ancestors : &str -> &str -> Vec String
+ancestors file root =
+  mut out = Vec::new () : Vec String
+  mut dir = parent file
+  mut more = true
+  loop
+    | !more = break
+    out.push (dir.clone ())
+    more := dir != root && dir != "/" && dir.starts_with root && out.len () < 32
+    dir := parent (&dir)
+  out
+
+-- The Cargo.toml files that would decide the crates of `files`.
+pub manifests : &[String] -> &str -> Vec String
+manifests files root =
+  mut out = BTreeSet::new () : BTreeSet String
+  mut it = files.iter ()
+  loop
+    Some f = it.next () else break
+    k = kind_of f
+    | k == Kind::Rust || k == Kind::Vlt =
+      out.extend ((ancestors f root).into_iter ().map (\d -> "{d}/Cargo.toml"))
+  out.into_iter ().collect ()
+
+-- The nearest directory of `file` with a Cargo.toml.
+pub crate_of : &str -> &str -> &BTreeSet String -> Option String
+crate_of file root found = (ancestors file root).into_iter ().find (\d -> found.contains (&manifest d))
+
+manifest : &String -> String
+manifest dir = "{dir}/Cargo.toml"
+
+statix_code : &str -> String
+statix_code n = "statix W{n}"
+
+cmd : &str -> &[&str] -> &str -> Cmd
+cmd program args dir = Cmd {
+  program = program.to_string (),
+  args = (args.iter ().map (\a -> a.to_string ())).collect (),
+  dir = dir.to_string (),
+}
+
+with_files : Cmd -> &[String] -> Cmd
+with_files c files =
+  mut c = c
+  c.args.extend_from_slice files
+  c
+
+job : Parser -> Cmd -> Vec String -> Job
+job parser cmd files = Job {
+  parser,
+  cmd,
+  files,
+}
+
+@derive Debug Clone PartialEq Eq
+pub data Plan
+  pub jobs    (Vec Job)
+  pub missing (BTreeSet String)
+
+-- The jobs for `files`, given the Cargo.toml files that exist and the
+-- programs on PATH; and what is needed but missing.
+pub plan : &[String] -> &str -> &BTreeSet String -> &BTreeSet String -> Plan
+plan files root found have =
+  mut jobs = Vec::new () : Vec Job
+  mut missing = BTreeSet::new () : BTreeSet String
+  mut crates = BTreeMap::new () : BTreeMap String (Vec String)
+  mut nix = Vec::new () : Vec String
+  mut shell = Vec::new () : Vec String
+  mut python = Vec::new () : Vec String
+  mut it = files.iter ()
+  loop
+    Some f = it.next () else break
+    k = kind_of f
+    | k == Kind::Rust || k == Kind::Vlt =
+      | crate_of f root found is Some c = (crates.entry c).or_default ().push (f.clone ())
+      | k == Kind::Vlt                  =
+        | have.contains "voltaic" = jobs.push (job Parser::Voltaic (cmd "voltaic" (&["check", "--json", f.as_str ()]) (&parent f)) ([f.clone ()].to_vec ()))
+        | _                       = missing.insert ("voltaic".to_string ())
+    | k == Kind::Nix                    = nix.push (f.clone ())
+    | k == Kind::Shell                  = shell.push (f.clone ())
+    | k == Kind::Python                 = python.push (f.clone ())
+  mut cs = crates.into_iter ()
+  loop
+    Some (dir, owned) = cs.next () else break
+    vlt = owned.iter ().any (\f -> kind_of f == Kind::Vlt)
+    | vlt && have.contains "voltaic" = jobs.push (job Parser::Voltaic (cmd "voltaic" (&["cargo-check", "--json", "--all-targets"]) (&dir)) owned)
+    | have.contains "cargo"          =
+      | vlt = missing.insert ("voltaic".to_string ())
+      jobs.push (job Parser::Cargo (cmd "cargo" (&["check", "--message-format=json", "--all-targets", "--quiet"]) (&dir)) owned)
+    | _                              = missing.insert ("cargo".to_string ())
+  mut ns = nix.iter ()
+  loop
+    Some f = ns.next () else break
+    dir = parent f
+    one = [f.clone ()].to_vec ()
+    | have.contains "nix-instantiate" = jobs.push (job Parser::NixParse (cmd "nix-instantiate" (&["--parse", f.as_str ()]) (&dir)) (one.clone ()))
+    | _                               = missing.insert ("nix-instantiate".to_string ())
+
+    | have.contains "statix" = jobs.push (job Parser::Statix (cmd "statix" (&["check", "-o", "errfmt", f.as_str ()]) (&dir)) one)
+    | _                      = missing.insert ("statix".to_string ())
+  | !nix.is_empty () && have.contains "deadnix" = jobs.push (job Parser::Deadnix (with_files (cmd "deadnix" (&["-o", "json"]) root) (&nix)) (nix.clone ()))
+  | !nix.is_empty ()                            = missing.insert ("deadnix".to_string ())
+
+  | !shell.is_empty () && have.contains "shellcheck" = jobs.push (job Parser::Shellcheck (with_files (cmd "shellcheck" (&["-f", "gcc"]) root) (&shell)) (shell.clone ()))
+  | !shell.is_empty ()                               = missing.insert ("shellcheck".to_string ())
+
+  | !python.is_empty () && have.contains "ruff" = jobs.push (job Parser::Ruff (with_files (cmd "ruff" (&["check", "--output-format", "json", "--no-cache"]) root) (&python)) (python.clone ()))
+  | !python.is_empty ()                         = missing.insert ("ruff".to_string ())
+  Plan {
+    jobs,
+    missing,
+  }
+
+-- Each checker in its own scope, so that one runaway build cannot take the
+-- machine: 4 GB, no swap.
+pub scoped : bool -> Cmd -> Cmd
+scoped systemd c =
+  | !systemd = c
+  | _        =
+    mut args = ((["--user", "--scope", "-q", "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0", "--"].iter ()).map (\a -> a.to_string ())).collect () : Vec String
+    args.push (c.program.clone ())
+    args.extend (c.args.iter ().cloned ())
+    Cmd {
+      program = "systemd-run".to_string (),
+      args,
+      dir = c.dir,
+    }
+
+-- A reported path, absolute: the file of the job it names, or under the
+-- job's directory. Cargo names files relative to the workspace, not the crate.
+pub resolve : &Job -> &str -> String
+resolve j path =
+  | path.starts_with '/' = path.to_string ()
+  | _                    =
+    under = "{j.cmd.dir}/{path}"
+    tail  = "/{path}"
+    | j.files.contains (&under)                                  = under
+    | (j.files.iter ()).find (\f -> f.ends_with (&tail)) is Some f = f.clone ()
+    | _                                                          = under
+
+diag : &Job -> &str -> u32 -> String -> Diag
+diag j path line text = Diag {
+  path = resolve j path,
+  line,
+  text,
+}
+
+coded : &str -> &str -> &str -> String
+coded severity message code =
+  | code.is_empty () = "{severity}: {message}"
+  | _                = "{severity}: {message} [{code}]"
+
+text_of : &Value -> &str -> String
+text_of v key = (((v.get key).and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
+
+line_of : &Value -> &str -> u32
+line_of v key = (((v.get key).and_then (\x -> x.as_u64 ())).and_then (\n -> (u32::try_from n).ok ())).unwrap_or 0
+
+-- What a checker said, as diagnostics.
+pub diags : &Job -> &Output -> Vec Diag
+diags j o =
+  | j.parser == Parser::Cargo      = cargo j (&o.out)
+  | j.parser == Parser::Voltaic    = voltaic j (&o.out)
+  | j.parser == Parser::NixParse   = nix_parse j (&o.err)
+  | j.parser == Parser::Statix     = statix j (&o.out)
+  | j.parser == Parser::Deadnix    = deadnix j (&o.out)
+  | j.parser == Parser::Shellcheck = shellcheck j (&o.out)
+  | _                              = ruff j (&o.out)
+
+json_of : &str -> Option Value
+json_of line = (serde_json::from_str line).ok ()
+
+-- `cargo check --message-format=json`: one JSON object per line.
+cargo : &Job -> &str -> Vec Diag
+cargo j out =
+  mut found = Vec::new () : Vec Diag
+  mut it = out.lines ()
+  loop
+    Some l = it.next () else break
+    | json_of l is Some v =
+      | (text_of (&v) "reason") == "compiler-message" = found.extend (cargo_message j (&v["message"]))
+  found
+
+cargo_message : &Job -> &Value -> Option Diag
+cargo_message j m =
+  level = text_of m "level"
+  spans = (m.get "spans").and_then (\s -> s.as_array ())
+  list = spans?
+  primary = (list.iter ()).find (\s -> (s.get "is_primary").and_then (\p -> p.as_bool ()) == Some true)
+  span = primary?
+  code = (m.get "code").map_or (String::new ()) (\c -> text_of c "code")
+  | level != "error" && level != "warning" = None
+  | _                                      = Some (diag j (&text_of span "file_name") (line_of span "line_start") (coded (&level) (&text_of m "message") (&code)))
+
+-- `voltaic check --json` and `voltaic cargo-check --json`: one report.
+voltaic : &Job -> &str -> Vec Diag
+voltaic j out =
+  parsed = (serde_json::from_str out).ok () : Option Value
+  Some v = parsed else return Vec::new ()
+  Some list = (v.get "diagnostics").and_then (\d -> d.as_array ()) else return Vec::new ()
+  (list.iter ().map (\d -> diag j (&text_of d "path") (line_of d "line") (coded (&text_of d "severity") (&text_of d "message") (&text_of d "code")))).collect ()
+
+-- `nix-instantiate --parse`: `error: …` and then `at PATH:LINE:COL:`.
+nix_parse : &Job -> &str -> Vec Diag
+nix_parse j err =
+  Some first = (err.lines ()).find (\l -> l.starts_with "error:") else return Vec::new ()
+  message = (first.trim_start_matches "error:").trim ()
+  at = ((err.lines ()).map (\l -> l.trim ())).find (\l -> l.starts_with "at ")
+  (path, line) =
+    | at is Some a = located (&a[3..a.len ()])
+    | _            = ((j.files.first ()).cloned ().unwrap_or_default (), 1)
+  [diag j (&path) line ("error: {message}")].to_vec ()
+
+located : &str -> (String, u32)
+located at =
+  parts = ((at.trim_end_matches ':').rsplitn 3 ':').collect () : Vec &str
+  | parts.len () == 3 = (parts[2].to_string (), (parts[1].parse ()).unwrap_or 1)
+  | _                 = (at.to_string (), 1)
+
+-- `statix check -o errfmt`: `PATH>LINE:COL:W|E:CODE:MESSAGE`.
+statix : &Job -> &str -> Vec Diag
+statix j out = ((out.lines ()).filter_map (\l -> statix_line j l)).collect ()
+
+statix_line : &Job -> &str -> Option Diag
+statix_line j l =
+  (path, rest) = (l.split_once '>')?
+  parts = (rest.splitn 5 ':').collect () : Vec &str
+  -- W0 is a parse error, which nix-instantiate says better.
+  | parts.len () < 5 || parts[3] == "0" = None
+  | _                =
+    severity =
+      | parts[2] == "E" = "error"
+      | _               = "warning"
+    Some (diag j path ((parts[0].parse ()).unwrap_or 0) (coded severity parts[4] (&statix_code parts[3])))
+
+-- `deadnix -o json`: one object per file.
+deadnix : &Job -> &str -> Vec Diag
+deadnix j out =
+  mut found = Vec::new () : Vec Diag
+  mut it = out.lines ()
+  loop
+    Some l = it.next () else break
+    | json_of l is Some v =
+      file = text_of (&v) "file"
+      | (v.get "results").and_then (\r -> r.as_array ()) is Some rs =
+        found.extend ((rs.iter ()).map (\r -> diag j (&file) (line_of r "line") (coded "warning" (&text_of r "message") "deadnix")))
+  found
+
+-- `shellcheck -f gcc`: `PATH:LINE:COL: LEVEL: MESSAGE [SCnnnn]`.
+shellcheck : &Job -> &str -> Vec Diag
+shellcheck j out = ((out.lines ()).filter_map (\l -> gcc_line j l)).collect ()
+
+gcc_line : &Job -> &str -> Option Diag
+gcc_line j l =
+  parts = (l.splitn 4 ':').collect () : Vec &str
+  | parts.len () < 4 = None
+  | _                =
+    line = (parts[1].parse ()).ok () : Option u32
+    Some (diag j parts[0] (line?) (parts[3].trim ().to_string ()))
+
+-- `ruff check --output-format json`: one array.
+ruff : &Job -> &str -> Vec Diag
+ruff j out =
+  parsed = (serde_json::from_str out).ok () : Option Value
+  Some v = parsed else return Vec::new ()
+  Some list = v.as_array () else return Vec::new ()
+  (list.iter ().map (\d -> diag j (&text_of d "filename") (line_of (&d["location"]) "row") (coded "warning" (&text_of d "message") (&text_of d "code")))).collect ()
+
+@cfg test
+strings : &[&str] -> Vec String
+strings xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+@cfg test
+set : &[&str] -> BTreeSet String
+set xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+@cfg test
+output : &str -> &str -> Output
+output out err = Output {
+  code = 1,
+  out = out.to_string (),
+  err = err.to_string (),
+}
+
+@cfg test
+one : Parser -> &str -> &[&str] -> Job
+one parser dir files = job parser (cmd "x" (&[]) dir) (strings files)
+
+test "kinds and the programs they need"
+  assert_eq! \-> kind_of "a/b.rs" \-> Kind::Rust
+  assert_eq! \-> kind_of "a/b.vlt" \-> Kind::Vlt
+  assert_eq! \-> kind_of "a/b.vlt.md" \-> Kind::Vlt
+  assert_eq! \-> kind_of "x.nix" \-> Kind::Nix
+  assert_eq! \-> kind_of "x.bash" \-> Kind::Shell
+  assert_eq! \-> kind_of "x.py" \-> Kind::Python
+  assert_eq! \-> kind_of "README.md" \-> Kind::Other
+  assert_eq! \-> wanted (&strings (&["a.nix", "b.sh", "c.md"])) \-> set (&["deadnix", "nix-instantiate", "shellcheck", "statix", "systemd-run"])
+
+test "a crate is the nearest Cargo.toml up to the root"
+  assert_eq! \-> parent "/r/a/b.rs" \-> "/r/a"
+  assert_eq! \-> parent "/b.rs" \-> "/"
+  assert_eq! \-> parent "b.rs" \-> "."
+  assert_eq! \-> ancestors "/r/a/src/b.rs" "/r" \-> strings (&["/r/a/src", "/r/a", "/r"])
+  assert_eq! \-> manifests (&strings (&["/r/a/src/b.rs", "/r/x.nix"])) "/r" \-> strings (&["/r/Cargo.toml", "/r/a/Cargo.toml", "/r/a/src/Cargo.toml"])
+  found = set (&["/r/Cargo.toml", "/r/a/Cargo.toml"])
+  assert_eq! \-> crate_of "/r/a/src/b.rs" "/r" (&found) \-> Some ("/r/a".to_string ())
+  assert_eq! \-> crate_of "/q/b.rs" "/r" (&found) \-> None
+
+test "a plan: one job per crate, per tool, and what is missing"
+  files = strings (&["/r/a/src/x.rs", "/r/a/src/y.vlt", "/r/b/z.rs", "/r/f.nix", "/r/s.sh", "/r/p.py", "/r/loose.vlt", "/r/n.md"])
+  found = set (&["/r/a/Cargo.toml", "/r/b/Cargo.toml"])
+  p = plan (&files) "/r" (&found) (&set (&["cargo", "voltaic", "nix-instantiate", "shellcheck"]))
+  programs = (p.jobs.iter ().map (\j -> label j)).collect () : Vec String
+  expected = strings (&["voltaic check --json /r/loose.vlt", "voltaic cargo-check --json --all-targets", "cargo check --message-format=json --all-targets --quiet", "nix-instantiate --parse /r/f.nix", "shellcheck -f gcc /r/s.sh"])
+  assert_eq! \-> programs \-> expected
+  assert_eq! \-> p.jobs[1].cmd.dir \-> "/r/a"
+  assert_eq! \-> p.jobs[1].files \-> strings (&["/r/a/src/x.rs", "/r/a/src/y.vlt"])
+  assert_eq! \-> p.missing \-> set (&["deadnix", "ruff", "statix"])
+
+test "a plan without the programs"
+  files = strings (&["/r/a/y.vlt", "/r/loose.vlt", "/r/b/z.rs", "/r/f.nix", "/r/s.sh"])
+  found = set (&["/r/a/Cargo.toml", "/r/b/Cargo.toml"])
+  p = plan (&files) "/r" (&found) (&set (&["cargo", "statix", "deadnix", "ruff"]))
+  assert_eq! \-> p.missing \-> set (&["nix-instantiate", "shellcheck", "voltaic"])
+  parsers = (p.jobs.iter ().map (\j -> j.parser)).collect () : Vec Parser
+  assert_eq! \-> parsers \-> [Parser::Cargo, Parser::Cargo, Parser::Statix, Parser::Deadnix].to_vec ()
+  none = plan (&files) "/r" (&found) (&BTreeSet::new ())
+  assert_eq! \-> none.jobs \-> Vec::new ()
+  assert! \-> none.missing.contains "cargo"
+  py = plan (&strings (&["/r/p.py"])) "/r" (&found) (&set (&["ruff"]))
+  assert_eq! \-> py.jobs[0].cmd.args \-> strings (&["check", "--output-format", "json", "--no-cache", "/r/p.py"])
+
+test "checkers run in a scope of their own"
+  c = cmd "cargo" (&["check"]) "/r"
+  assert_eq! \-> scoped false (c.clone ()) \-> c.clone ()
+  s = scoped true c
+  assert_eq! \-> s.program \-> "systemd-run"
+  assert_eq! \-> s.args.join " " \-> "--user --scope -q -p MemoryMax=4G -p MemorySwapMax=0 -- cargo check"
+  assert_eq! \-> s.dir \-> "/r"
+
+test "paths resolve onto the job's files"
+  j = one Parser::Cargo "/w/crate" (&["/w/crate/src/a.rs", "/w/crate/b/c.rs"])
+  assert_eq! \-> resolve (&j) "/abs/x.rs" \-> "/abs/x.rs"
+  assert_eq! \-> resolve (&j) "src/a.rs" \-> "/w/crate/src/a.rs"
+  assert_eq! \-> resolve (&j) "crate/b/c.rs" \-> "/w/crate/b/c.rs"
+  assert_eq! \-> resolve (&j) "other.rs" \-> "/w/crate/other.rs"
+
+test "cargo's JSON: primary spans of errors and warnings"
+  j = one Parser::Cargo "/w/c" (&["/w/c/src/main.rs"])
+  out = fixture "cargo.jsonl"
+  d = diags (&j) (&output (&out) "")
+  assert_eq! \-> d.len () \-> 2
+  assert_eq! \-> d[0] \-> Diag { path = "/w/c/src/main.rs".to_string (), line = 3, text = "warning: unused variable: `x` [unused_variables]".to_string () }
+  assert_eq! \-> d[1].text \-> "error: bad"
+  assert_eq! \-> d[1].line \-> 7
+
+test "voltaic's JSON"
+  j = one Parser::Voltaic "/w/c" (&["/w/c/src/cli.vlt"])
+  out = fixture "voltaic.json"
+  d = diags (&j) (&output (&out) "")
+  assert_eq! \-> d \-> [Diag { path = "/w/c/src/cli.vlt".to_string (), line = 15, text = "error: mismatched types [E0308]".to_string () }].to_vec ()
+  assert_eq! \-> diags (&j) (&output "garbage" "") \-> Vec::new ()
+  assert_eq! \-> diags (&j) (&output (&fixture "empty.json") "") \-> Vec::new ()
+
+test "nix-instantiate's parse error"
+  j = one Parser::NixParse "/w" (&["/w/bad.nix"])
+  err = "error: syntax error, unexpected end of file, expecting ';'\n       at /w/bad.nix:2:1:\n            1| let a = 1; in x = 1\n"
+  d = diags (&j) (&output "" err)
+  assert_eq! \-> d \-> [Diag { path = "/w/bad.nix".to_string (), line = 2, text = "error: syntax error, unexpected end of file, expecting ';'".to_string () }].to_vec ()
+  plain = diags (&j) (&output "" "error: something\n")
+  assert_eq! \-> plain[0].path \-> "/w/bad.nix"
+  assert_eq! \-> plain[0].line \-> 1
+  assert_eq! \-> diags (&j) (&output "(ast)" "") \-> Vec::new ()
+  assert_eq! \-> located "nowhere" \-> ("nowhere".to_string (), 1)
+
+test "statix and deadnix"
+  j = one Parser::Statix "/w" (&["/w/st.nix"])
+  d = diags (&j) (&output "st.nix>2:21:W:1:Comparing `a` with boolean literal `true`\nst.nix>3:1:E:9:Bad\nst.nix>1:1:E:0:Unexpected end of file\nnoise\nx>y" "")
+  assert_eq! \-> d.len () \-> 2
+  assert_eq! \-> d[0] \-> Diag { path = "/w/st.nix".to_string (), line = 2, text = "warning: Comparing `a` with boolean literal `true` [statix W1]".to_string () }
+  assert_eq! \-> d[1].text \-> "error: Bad [statix W9]"
+  k = one Parser::Deadnix "/w" (&["/w/l.nix"])
+  e = diags (&k) (&output (&fixture "deadnix.jsonl") "")
+  assert_eq! \-> e \-> [Diag { path = "/w/l.nix".to_string (), line = 2, text = "warning: Unused let binding: a [deadnix]".to_string () }].to_vec ()
+
+test "shellcheck and ruff"
+  j = one Parser::Shellcheck "/w" (&["/w/a.sh"])
+  d = diags (&j) (&output "a.sh:3:1: warning: Use 'cd ... || exit' in case cd fails. [SC2164]\nbad line\na.sh:x:1: no: line" "")
+  assert_eq! \-> d \-> [Diag { path = "/w/a.sh".to_string (), line = 3, text = "warning: Use 'cd ... || exit' in case cd fails. [SC2164]".to_string () }].to_vec ()
+  r = one Parser::Ruff "/w" (&["/w/a.py"])
+  e = diags (&r) (&output (&fixture "ruff.json") "")
+  assert_eq! \-> e \-> [Diag { path = "/w/a.py".to_string (), line = 1, text = "warning: `os` imported but unused [F401]".to_string () }].to_vec ()
+  assert_eq! \-> diags (&r) (&output "nope" "") \-> Vec::new ()
+  assert_eq! \-> diags (&r) (&output (&fixture "empty.json") "") \-> Vec::new ()
+
+@cfg test
+label : &Job -> String
+label j = (j.cmd.program.clone ()) + " " + (&j.cmd.args.join " ")
+
+@cfg test
+fixture : &str -> String
+fixture name =
+  dir = env! \-> "CARGO_MANIFEST_DIR"
+  (std::fs::read_to_string ("{dir}/tests/fixtures/output/{name}")).expect "a fixture"

@@ -1,10 +1,19 @@
 -- The command line, read without touching anything (pure).
 
-pub const USAGE : &str = "usage: vtemplate [NAME]\n       vtemplate --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+pub const USAGE : &str = "usage: vcheck [--all] [PATH...]   new diagnostics on changed lines (default: files changed vs HEAD)\n       vcheck hook post-tool-use     Claude Code PostToolUse hook (JSON on stdin)\n       vcheck --version | --help\n\n  --all  every diagnostic in PATH, seen before or not, changed line or not\n  exit   0 nothing new, 1 new diagnostics, 2 bad command line"
+
+@derive Debug Clone PartialEq Eq
+pub data Check
+  pub paths     (Vec String)
+  pub all       bool
+  -- Internal (the hook's background run): write the report into this
+  -- directory instead of printing it.
+  pub report_to (Option String)
 
 @derive Debug Clone PartialEq Eq
 pub data Command
-  = Greet String
+  = Run Check
+  | Hook
   | Help
   | Version
 
@@ -12,31 +21,66 @@ pub data Command
 pub parse_args : &[String] -> Result Command String
 parse_args args =
   first = (args.first ()).map_or "" (\a -> a.as_str ())
-  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
   | first == "--help" || first == "-h" = Ok Command::Help
   | first == "--version"               = Ok Command::Version
-  | first.starts_with '-'              = Err "no option named {first}"
-  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
-  | _                                  = Ok (Command::Greet (first.to_string ()))
+  | first == "hook"                    = hook (&args[1..args.len ()])
+  | _                                  = check args
 
--- What `Greet` prints.
-pub greeting : &str -> String
-greeting name = "hello, {name}\n"
+hook : &[String] -> Result Command String
+hook rest =
+  said = rest.join " "
+  | said == "post-tool-use" = Ok Command::Hook
+  | _                       = Err "hook: only post-tool-use, not {said}"
+
+check : &[String] -> Result Command String
+check args =
+  mut c = Check {
+    paths = Vec::new (),
+    all = false,
+    report_to = None,
+  }
+  mut it = args.iter ()
+  mut bad = None : Option String
+  mut only_paths = false
+  loop
+    Some a = it.next () else break
+    | only_paths                = c.paths.push (a.clone ())
+    | a == "--"                 = only_paths := true
+    | a == "--all"              = c.all := true
+    | a == "--report-to"        =
+      | it.next () is Some d = c.report_to := Some (d.clone ())
+      | _                    = bad := Some ("--report-to needs a directory".to_string ())
+    | a.starts_with '-'         = bad := Some ("no option named {a}")
+    | _                         = c.paths.push (a.clone ())
+  | bad is Some why = Err why
+  | _               = Ok (Command::Run c)
 
 @cfg test
 words : &[&str] -> Vec String
 words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
 
-test "a name, or the world"
-  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
-  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
-  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
+@cfg test
+run : &[&str] -> bool -> Option String -> Result Command String
+run paths all report_to = Ok (Command::Run (Check {
+  paths = words paths,
+  all,
+  report_to,
+}))
 
-test "help and version"
-  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
+test "paths, --all and the internal --report-to"
+  assert_eq! \-> parse_args (&[]) \-> run (&[]) false None
+  assert_eq! \-> parse_args (&words (&["a.rs", "--all", "b.nix"])) \-> run (&["a.rs", "b.nix"]) true None
+  assert_eq! \-> parse_args (&words (&["--report-to", "/s/d", "a.rs"])) \-> run (&["a.rs"]) false (Some ("/s/d".to_string ()))
+  assert_eq! \-> parse_args (&words (&["--", "--all"])) \-> run (&["--all"]) false None
+
+test "hook, help and version"
+  assert_eq! \-> parse_args (&words (&["hook", "post-tool-use"])) \-> Ok Command::Hook
   assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
 
 test "what is refused, and why"
   assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
-  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())
+  assert_eq! \-> parse_args (&words (&["--report-to"])) \-> Err ("--report-to needs a directory".to_string ())
+  assert_eq! \-> parse_args (&words (&["hook", "pre-tool-use"])) \-> Err ("hook: only post-tool-use, not pre-tool-use".to_string ())
+  assert_eq! \-> parse_args (&words (&["hook"])) \-> Err ("hook: only post-tool-use, not ".to_string ())

@@ -1,0 +1,111 @@
+-- `vcheck hook post-tool-use`: Claude Code's PostToolUse hook (pure part).
+--
+-- After Edit, Write, MultiEdit or any mcp__vedit__* tool, the files it wrote
+-- are checked; the answer carries the new diagnostics as `additionalContext`,
+-- or is nothing at all. It fails open: a payload it cannot read is no answer.
+
+import serde_json::{Map, Value}
+
+@derive Debug Clone PartialEq Eq
+pub data Edited
+  pub paths (Vec String)
+  pub cwd   String
+
+-- Whether the hook is for this tool.
+pub watched : &str -> bool
+watched tool = tool == "Edit" || tool == "Write" || tool == "MultiEdit" || tool.starts_with "mcp__vedit__"
+
+-- The files a tool call wrote, absolute.
+pub edited : &str -> Option Edited
+edited payload =
+  v    = ((serde_json::from_str payload).ok ())? : Value
+  tool = (v["tool_name"].as_str ())?
+  cwd  = ((v["cwd"].as_str ()).unwrap_or "").to_string ()
+  input = &v["tool_input"]
+  mut found = Vec::new () : Vec String
+  mut keys = ["file_path", "path", "notebook_path"].iter ()
+  loop
+    Some k = keys.next () else break
+    | input[*k].as_str () is Some p = found.push (p.to_string ())
+  mut lists = ["paths", "files", "edits"].iter ()
+  loop
+    Some k = lists.next () else break
+    | input[*k].as_array () is Some items = found.extend ((items.iter ()).filter_map (\i -> path_in i))
+  paths = (found.into_iter ().map (\p -> absolute (&cwd) (&p))).collect () : Vec String
+  mut unique = Vec::new () : Vec String
+  mut ps = paths.into_iter ()
+  loop
+    Some p = ps.next () else break
+    | !(unique.contains (&p)) = unique.push p
+  | !(watched tool) || unique.is_empty () = None
+  | _                                     = Some (Edited {
+    paths = unique,
+    cwd,
+  })
+
+path_in : &Value -> Option String
+path_in item =
+  found = ((item.as_str ()).or_else (\-> item["file_path"].as_str ())).or_else (\-> item["path"].as_str ())
+  found.map (\p -> p.to_string ())
+
+pub absolute : &str -> &str -> String
+absolute cwd path =
+  | path.starts_with '/' || cwd.is_empty () = path.to_string ()
+  | _                                       = "{cwd}/{path}"
+
+-- The hook's answer: `text` as additional context, or nothing.
+pub answer : &str -> String
+answer text =
+  | text.trim ().is_empty () = String::new ()
+  | _                        =
+    mut inner = Map::new ()
+    inner.insert ("hookEventName".to_string ()) (Value::from "PostToolUse")
+    inner.insert ("additionalContext".to_string ()) (Value::from (text.trim_end ()))
+    mut outer = Map::new ()
+    outer.insert ("hookSpecificOutput".to_string ()) (Value::Object inner)
+    json = (Value::Object outer).to_string ()
+    "{json}\n"
+
+@cfg test
+payload : &str -> Value -> String
+payload tool input =
+  mut call = Map::new ()
+  call.insert ("tool_name".to_string ()) (Value::from tool)
+  call.insert ("cwd".to_string ()) (Value::from "/r")
+  call.insert ("tool_input".to_string ()) input
+  (Value::Object call).to_string ()
+
+@cfg test
+object : &[(&str, Value)] -> Value
+object pairs =
+  mut m = Map::new ()
+  mut it = pairs.iter ()
+  loop
+    Some (k, v) = it.next () else break
+    m.insert (k.to_string ()) (v.clone ())
+  Value::Object m
+
+test "the files an edit wrote"
+  e = (edited (&payload "Edit" (object (&[("file_path", Value::from "/r/src/a.rs"), ("old_string", Value::from "x")])))).expect "an edit"
+  assert_eq! \-> e.paths \-> ["/r/src/a.rs".to_string ()].to_vec ()
+  assert_eq! \-> e.cwd \-> "/r"
+  w = (edited (&payload "Write" (object (&[("file_path", Value::from "b.nix")])))).expect "a write"
+  assert_eq! \-> w.paths \-> ["/r/b.nix".to_string ()].to_vec ()
+  edits = Value::from ([object (&[("path", Value::from "x.sh")]), object (&[("file_path", Value::from "/r/x.sh")]), Value::from "y.py", Value::from 3].to_vec ())
+  v = (edited (&payload "mcp__vedit__apply" (object (&[("edits", edits)])))).expect "a vedit call"
+  assert_eq! \-> v.paths \-> ["/r/x.sh".to_string (), "/r/y.py".to_string ()].to_vec ()
+
+test "nothing for other tools, or for what cannot be read"
+  assert_eq! \-> edited (&payload "Read" (object (&[("file_path", Value::from "/r/a.rs")]))) \-> None
+  assert_eq! \-> edited (&payload "Edit" (object (&[]))) \-> None
+  assert_eq! \-> edited "not json" \-> None
+  assert_eq! \-> edited "[]" \-> None
+  assert_eq! \-> absolute "" "a" \-> "a"
+
+test "the answer is additional context, or nothing"
+  assert_eq! \-> answer "  \n" \-> ""
+  said = answer "a.rs:3: error: e\n"
+  v = (serde_json::from_str (&said)).expect "json" : Value
+  assert_eq! \-> v["hookSpecificOutput"]["hookEventName"] \-> "PostToolUse"
+  assert_eq! \-> v["hookSpecificOutput"]["additionalContext"] \-> "a.rs:3: error: e"
+  assert! \-> said.ends_with '\n'
