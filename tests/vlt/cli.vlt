@@ -181,6 +181,10 @@ test "the hook: context after an edit, 'checking' when slow, picked up next time
     next = hook (&dir) "run.sh" "20000"
     assert! \-> next.contains "\"hookEventName\":\"PostToolUse\"" \-> "{next}"
     assert! \-> next.contains "SC2086" \-> "{next}"
+    -- The slow run and the next one may both report: whatever is left comes now,
+    -- and after that there is nothing.
+    rest = hook (&dir) "README" "20000"
+    assert! \-> !(rest.contains "still checking") \-> "{rest}"
     assert_eq! \-> hook (&dir) "README" "20000" \-> ""
     ignored = run_in (&dir) (&["hook", "post-tool-use"]) "not json"
     assert_eq! \-> out (&ignored) \-> ""
