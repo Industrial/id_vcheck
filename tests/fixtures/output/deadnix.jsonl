@@ -1,0 +1,3 @@
+{"file":"l.nix","results":[{"column":5,"endColumn":6,"line":2,"message":"Unused let binding: a"}]}
+not json
+{"file":"m.nix"}

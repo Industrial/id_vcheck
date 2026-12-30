@@ -1,6 +1,6 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
+-- The real capabilities: stdout, stderr, the exit status and the machine. Plus
+-- the program edge: one layer that provides them, and `start`, which runs the
+-- program and returns the status it set.
 --
 -- This is the only file that touches the machine. Its tests run against the
 -- real machine; the program is tested on in-memory capabilities in `app.vlt`.
@@ -12,11 +12,15 @@ import std::sync::atomic::{AtomicU8, Ordering}
 
 import id_effect::{Effect, Layer, Never, sync}
 
-import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import crate::app::{Context, program}
+import crate::checks::{Cmd, Output}
+import crate::ports::{AppEnv, Exit, Exiting, Machine, Printer, Stderr, Stdout, System, env}
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
+
+-- How long the hook waits for a check by default, in milliseconds.
+pub const BUDGET : u64 = 8000
 
 -- Written whole; a closed pipe is not worth a panic.
 data StdoutPrinter = StdoutPrinter
@@ -34,8 +38,9 @@ instance Printer StderrPrinter
 written : given <W: Write> W -> String -> ()
 written sink text =
   mut sink = sink
-  (sink.write_all (text.as_bytes ())).ok ()
-  (sink.flush ()).ok ()
+  | !(text.is_empty ()) =
+    (sink.write_all (text.as_bytes ())).ok ()
+    (sink.flush ()).ok ()
   ()
 
 -- The status, kept for `start` to return.
@@ -48,6 +53,142 @@ instance Exiting LiveExit
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
 
+pub data LiveMachine = LiveMachine
+
+instance Machine LiveMachine
+  run : &Self -> Cmd -> Effect (Option Output) Never
+  run it c = sync $ move \-> ran c
+
+  which : &Self -> String -> Effect bool Never
+  which it name = sync $ move \-> on_path (&name)
+
+  exists : &Self -> String -> Effect bool Never
+  exists it path = sync $ move \-> (std::path::Path::new (&path)).is_file ()
+
+  read : &Self -> String -> Effect (Option String) Never
+  read it path = sync $ move \-> (std::fs::read_to_string (&path)).ok ()
+
+  write : &Self -> String -> String -> Effect () Never
+  write it path text = sync $ move \-> replace (&path) (&text)
+
+  remove : &Self -> String -> Effect () Never
+  remove it path = sync $ move \-> (std::fs::remove_file (&path)).unwrap_or_default ()
+
+  list : &Self -> String -> Effect (Vec String) Never
+  list it dir = sync $ move \-> listed (&dir)
+
+  stdin : &Self -> Effect String Never
+  stdin it = sync $ move \-> all_of_stdin ()
+
+  stamp : &Self -> Effect String Never
+  stamp it = sync $ move \-> stamped ()
+
+  detach : &Self -> Cmd -> u64 -> Effect bool Never
+  detach it c ms = sync $ move \-> detached c ms
+
+rust """
+  /// Run a program to its end, stdin closed.
+  fn ran(c: Cmd) -> Option<Output> {
+      let out = std::process::Command::new(&c.program)
+          .args(&c.args)
+          .current_dir(&c.dir)
+          .stdin(std::process::Stdio::null())
+          .output()
+          .ok()?;
+      Some(Output {
+          code: out.status.code().unwrap_or(-1),
+          out: String::from_utf8_lossy(&out.stdout).into_owned(),
+          err: String::from_utf8_lossy(&out.stderr).into_owned(),
+      })
+  }
+
+  /// An executable file of this name in a directory of PATH. systemd-run
+  /// --user also needs the user manager's bus, which a container or a bare
+  /// ssh session may not have.
+  fn on_path(name: &str) -> bool {
+      use std::os::unix::fs::PermissionsExt;
+      let found = std::env::var_os("PATH").is_some_and(|path| {
+          std::env::split_paths(&path).any(|dir| {
+              std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+          })
+      });
+      found && (name != "systemd-run" || user_bus())
+  }
+
+  fn user_bus() -> bool {
+      std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| std::path::Path::new(&dir).join("bus").exists())
+  }
+
+  /// Written to a file beside it, then renamed over it: a reader sees all or nothing.
+  fn replace(path: &str, text: &str) {
+      let target = std::path::Path::new(path);
+      if let Some(dir) = target.parent() {
+          let _ = std::fs::create_dir_all(dir);
+      }
+      let beside = format!("{path}.{}.tmp", std::process::id());
+      if std::fs::write(&beside, text).is_ok() && std::fs::rename(&beside, target).is_err() {
+          let _ = std::fs::remove_file(&beside);
+      }
+  }
+
+  fn listed(dir: &str) -> Vec<String> {
+      let mut names: Vec<String> = std::fs::read_dir(dir)
+          .map(|entries| {
+              entries
+                  .filter_map(|e| e.ok())
+                  .map(|e| e.path().to_string_lossy().into_owned())
+                  .filter(|p| !p.ends_with(".tmp"))
+                  .collect()
+          })
+          .unwrap_or_default();
+      names.sort();
+      names
+  }
+
+  fn all_of_stdin() -> String {
+      let mut text = String::new();
+      let _ = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut text);
+      text
+  }
+
+  /// Nanoseconds since the epoch and the process: sorts by time, and unique.
+  fn stamped() -> String {
+      let nanos = std::time::SystemTime::now()
+          .duration_since(std::time::UNIX_EPOCH)
+          .map_or(0, |d| d.as_nanos());
+      format!("{nanos:024}-{}", std::process::id())
+  }
+
+  /// Start `c` in a process group of its own, so that whoever ends us does not
+  /// end it, and wait up to `ms` for it: poll(2) on a pipe whose only writer is
+  /// the child sees the pipe close when the child is gone.
+  fn detached(c: Cmd, ms: u64) -> bool {
+      use std::os::fd::AsRawFd;
+      use std::os::unix::process::CommandExt;
+      let Ok((reader, writer)) = std::io::pipe() else {
+          return false;
+      };
+      let started = std::process::Command::new(&c.program)
+          .args(&c.args)
+          .current_dir(&c.dir)
+          .stdin(std::process::Stdio::null())
+          .stdout(writer)
+          .stderr(std::process::Stdio::null())
+          .process_group(0)
+          .spawn();
+      let Ok(child) = started else {
+          return false;
+      };
+      // The child is reaped by init once we are gone; we never wait for it here.
+      drop(child);
+      let mut fd = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+      let timeout = libc::c_int::try_from(ms).unwrap_or(libc::c_int::MAX);
+      // SAFETY: poll(2) on one pollfd that outlives the call.
+      let ready = unsafe { libc::poll(&mut fd, 1, timeout) };
+      ready > 0
+  }
+"""
+
 -- The live environment, its status kept in `code`.
 pub layer : Arc AtomicU8 -> Layer AppEnv Never
 layer code = Layer::succeed $ env (Stdout {
@@ -58,14 +199,34 @@ layer code = Layer::succeed $ env (Stdout {
   inner = Arc::new (LiveExit {
     code,
   }),
+}) (System {
+  inner = Arc::new LiveMachine,
 })
+
+env_of : &str -> Option String
+env_of key = (std::env::var key).ok ().filter (\v -> !v.is_empty ())
+
+-- Where this process runs, from its environment.
+pub context : Context
+context =
+  home = (env_of "HOME").unwrap_or ("/tmp".to_string ())
+  base = (env_of "XDG_STATE_HOME").unwrap_or ("{home}/.local/state")
+  cwd = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or (".".to_string ())
+  exe = ((std::env::current_exe ()).map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or ("vcheck".to_string ())
+  budget = ((env_of "VCHECK_BUDGET_MS").and_then (\b -> (b.parse ()).ok ())).unwrap_or BUDGET
+  Context {
+    cwd,
+    state = "{base}/vcheck",
+    exe,
+    budget,
+  }
 
 -- The program, on the live environment, with this process's arguments.
 pub start : ExitCode
 start =
   code = Arc::new $ AtomicU8::new DIED
   args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
-  _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  _ran = ((program (context ()) (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
 test "the live capabilities print and keep the status"

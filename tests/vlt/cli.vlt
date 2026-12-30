@@ -1,16 +1,18 @@
--- The binary itself: what it prints, and its exit codes.
+-- The binary itself, on real checkers: a git repository per language made
+-- from tests/fixtures/<language>, committed, then edited. A test whose
+-- checker (or git) is not on this machine checks only what it can.
 
-import std::process::{Command, Output}
+import std::path::{Path, PathBuf}
+import std::process::{Command, Output, Stdio}
 
-const BIN : &str = env! \-> "CARGO_BIN_EXE_vtemplate"
+const BIN : &str = env! \-> "CARGO_BIN_EXE_vcheck"
 
 const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
-run : &[&str] -> Output
-run args =
-  mut c = Command::new BIN
-  c.args args
-  (c.output ()).expect "the binary runs"
+fixtures : PathBuf
+fixtures =
+  dir = env! \-> "CARGO_MANIFEST_DIR"
+  (Path::new dir).join "tests/fixtures"
 
 out : &Output -> String
 out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
@@ -18,21 +20,171 @@ out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
 err : &Output -> String
 err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
 
-test "it greets the world, or a name, and exits 0"
-  world = run (&[])
-  assert_eq! \-> world.status.code () \-> Some 0
-  assert_eq! \-> out (&world) \-> "hello, world\n"
-  assert_eq! \-> err (&world) \-> ""
-  ada = run (&["ada"])
-  assert_eq! \-> out (&ada) \-> "hello, ada\n"
+have : &str -> bool
+have tool = ((Command::new "sh").args (["-c", "command -v \"$0\" >/dev/null", tool])).status ().is_ok_and (\s -> s.success ())
 
-test "--version says the crate's version"
-  v = run (&["--version"])
+run_in : &Path -> &[&str] -> &str -> Output
+run_in dir args stdin =
+  mut c = Command::new BIN
+  c.args args
+  c.current_dir dir
+  c.env "XDG_STATE_HOME" (dir.join ".state")
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  c.stderr (Stdio::piped ())
+  mut child = (c.spawn ()).expect "the binary runs"
+  mut pipe = (child.stdin.take ()).expect "stdin"
+  (std::io::Write::write_all (&mut pipe) (stdin.as_bytes ())).ok ()
+  drop pipe
+  (child.wait_with_output ()).expect "the binary ends"
+
+git : &Path -> &[&str] -> ()
+git dir args =
+  mut c = Command::new "git"
+  c.args (["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+  c.args args
+  c.current_dir dir
+  ok = c.status ()
+  assert! \-> ok.is_ok_and (\s -> s.success ()) \-> "git {args:?}"
+  ()
+
+-- A fresh repository holding the fixture `name`, committed; nothing edited yet.
+repo : &str -> PathBuf
+repo name =
+  nanos = (std::time::SystemTime::now ().duration_since std::time::UNIX_EPOCH).map_or 0 (\d -> d.as_nanos ())
+  pid = std::process::id ()
+  dir = std::env::temp_dir ().join ("vcheck-{name}-{pid}-{nanos}")
+  copy (&(fixtures ()).join name) (&dir)
+  (std::fs::write (dir.join ".gitignore") ".state\n").expect "written"
+  git (&dir) (&["init", "-q"])
+  git (&dir) (&["add", "-A"])
+  git (&dir) (&["commit", "-qm", "fixture"])
+  dir
+
+rust """
+  /// The fixture, without its edits; `Cargo.toml.fixture` becomes `Cargo.toml`.
+  fn copy(from: &Path, to: &Path) {
+      std::fs::create_dir_all(to).expect("a directory");
+      for entry in std::fs::read_dir(from).expect("the fixture").flatten() {
+          let name = entry.file_name().to_string_lossy().into_owned();
+          let path = entry.path();
+          if path.is_dir() {
+              copy(&path, &to.join(&name));
+          } else if !name.ends_with(".edited") && !name.ends_with(".broken") {
+              std::fs::copy(&path, to.join(name.trim_end_matches(".fixture"))).expect("copied");
+          }
+      }
+  }
+"""
+
+-- `file` in the repository becomes the fixture's `file.<how>`.
+edit : &Path -> &str -> &str -> &str -> ()
+edit dir name file how =
+  from = ((fixtures ()).join name).join ("{file}.{how}")
+  (std::fs::copy from (dir.join file)).expect "the edit"
+  ()
+
+test "--version and --help, exit 0"
+  dir = std::env::temp_dir ()
+  v = run_in (&dir) (&["--version"]) ""
   assert_eq! \-> v.status.code () \-> Some 0
-  assert_eq! \-> out (&v) \-> format! \-> "vtemplate {VERSION}\n"
+  assert_eq! \-> out (&v) \-> format! \-> "vcheck {VERSION}\n"
+  h = run_in (&dir) (&["--help"]) ""
+  assert! \-> (out (&h)).starts_with "usage: vcheck"
 
 test "a bad command line exits 2 with the usage on stderr"
-  bad = run (&["--loud"])
+  bad = run_in (&std::env::temp_dir ()) (&["--loud"]) ""
   assert_eq! \-> bad.status.code () \-> Some 2
   assert_eq! \-> out (&bad) \-> ""
-  assert! \-> (err (&bad)).contains "usage: vtemplate" \-> "{err (&bad)}"
+  assert! \-> (err (&bad)).contains "usage: vcheck" \-> "{err (&bad)}"
+
+test "rust: a new warning on the changed line, once"
+  | have "git" && have "cargo" =
+    dir = repo "rust"
+    edit (&dir) "rust" "src/main.rs" "edited"
+    first = run_in (&dir) (&[]) ""
+    assert! \-> (out (&first)).contains "src/main.rs:2: warning: unused variable: `unused` [unused_variables]" \-> "{out (&first)}{err (&first)}"
+    assert_eq! \-> first.status.code () \-> Some 1
+    again = run_in (&dir) (&[]) ""
+    assert_eq! \-> out (&again) \-> ""
+    assert_eq! \-> again.status.code () \-> Some 0
+
+test "nix: lints on changed lines, and a parse error"
+  | have "git" && have "nix-instantiate" =
+    dir = repo "nix"
+    edit (&dir) "nix" "default.nix" "edited"
+    lints = out (&run_in (&dir) (&["default.nix"]) "")
+    | have "statix" = assert! \-> lints.contains "default.nix:2: warning: Useless parentheses around value in binding [statix" \-> "{lints}"
+
+    | have "deadnix" = assert! \-> lints.contains "default.nix:1: warning: Unused lambda pattern: y [deadnix]" \-> "{lints}"
+
+    edit (&dir) "nix" "default.nix" "broken"
+    broken = out (&run_in (&dir) (&[]) "")
+    assert! \-> broken.contains "default.nix:2: error: syntax error, unexpected end of file" \-> "{broken}"
+
+test "shell: shellcheck on changed lines"
+  | have "git" && have "shellcheck" =
+    dir = repo "shell"
+    edit (&dir) "shell" "run.sh" "edited"
+    said = out (&run_in (&dir) (&[]) "")
+    assert! \-> said.contains "run.sh:2: note: Double quote to prevent globbing and word splitting. [SC2086]" \-> "{said}"
+    assert! \-> said.contains "run.sh:3: warning:" \-> "{said}"
+
+test "python: ruff on a new file"
+  | have "git" && have "ruff" =
+    dir = repo "python"
+    edit (&dir) "python" "app.py" "edited"
+    said = out (&run_in (&dir) (&[]) "")
+    assert! \-> said.contains "app.py:1: warning: `os` imported but unused [F401]" \-> "{said}"
+
+test "voltaic: a file outside any crate"
+  | have "git" && have "voltaic" =
+    dir = repo "voltaic"
+    edit (&dir) "voltaic" "lone.vlt" "edited"
+    said = out (&run_in (&dir) (&[]) "")
+    assert! \-> said.contains "lone.vlt:5: error: mismatched types: expected `String`, found `i32` [E0308]" \-> "{said}"
+
+@cfg test
+edit_payload : &Path -> &str -> String
+edit_payload dir file =
+  mut input = serde_json::Map::new ()
+  input.insert ("file_path".to_string ()) (serde_json::Value::from (((dir.join file).to_string_lossy ()).into_owned ()))
+  mut call = serde_json::Map::new ()
+  call.insert ("tool_name".to_string ()) (serde_json::Value::from "Edit")
+  call.insert ("cwd".to_string ()) (serde_json::Value::from ((dir.to_string_lossy ()).into_owned ()))
+  call.insert ("tool_input".to_string ()) (serde_json::Value::Object input)
+  (serde_json::Value::Object call).to_string ()
+
+hook : &Path -> &str -> &str -> String
+hook dir file budget =
+  mut c = Command::new BIN
+  c.args (["hook", "post-tool-use"])
+  c.current_dir dir
+  c.env "XDG_STATE_HOME" (dir.join ".state")
+  c.env "VCHECK_BUDGET_MS" budget
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  mut child = (c.spawn ()).expect "the hook runs"
+  input = edit_payload dir file
+  mut pipe = (child.stdin.take ()).expect "stdin"
+  (std::io::Write::write_all (&mut pipe) (input.as_bytes ())).ok ()
+  drop pipe
+  o = (child.wait_with_output ()).expect "the hook ends"
+  out (&o)
+
+test "the hook: context after an edit, 'checking' when slow, picked up next time"
+  | have "git" && have "shellcheck" =
+    dir = repo "shell"
+    edit (&dir) "shell" "run.sh" "edited"
+    slow = hook (&dir) "run.sh" "0"
+    assert! \-> slow.contains "vcheck: still checking run.sh" \-> "{slow}"
+    next = hook (&dir) "run.sh" "20000"
+    assert! \-> next.contains "\"hookEventName\":\"PostToolUse\"" \-> "{next}"
+    assert! \-> next.contains "SC2086" \-> "{next}"
+    -- The slow run and the next one may both report: whatever is left comes now,
+    -- and after that there is nothing.
+    rest = hook (&dir) "README" "20000"
+    assert! \-> !(rest.contains "still checking") \-> "{rest}"
+    assert_eq! \-> hook (&dir) "README" "20000" \-> ""
+    ignored = run_in (&dir) (&["hook", "post-tool-use"]) "not json"
+    assert_eq! \-> out (&ignored) \-> ""

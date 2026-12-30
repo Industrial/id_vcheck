@@ -1,0 +1,194 @@
+-- What is worth saying (pure): the diagnostics on changed lines, the ones not
+-- seen in the previous run, a note once per missing checker, and the lines an
+-- agent reads, capped.
+--
+-- The previous run is kept per repository as JSON:
+--   {"seen": {PATH: [TEXT, ...]}, "said": [TOOL, ...]}
+-- A diagnostic is known by its file and text, not its line: an edit above it
+-- moves it, and it is still the same one.
+
+import std::collections::{BTreeMap, BTreeSet}
+
+import serde_json::{Map, Value}
+
+import crate::checks::Diag
+import crate::diff::{Lines, touches}
+
+-- At most this many diagnostics are printed.
+pub const CAP : usize = 20
+
+@derive Debug Clone Default PartialEq Eq
+pub data State
+  pub seen (BTreeMap String (Vec String))
+  pub said (BTreeSet String)
+
+-- The state as it was written; anything unreadable is a first run.
+pub from_json : &str -> State
+from_json text =
+  v = ((serde_json::from_str text).ok ()).unwrap_or Value::Null : Value
+  mut st = State::default ()
+  | v["seen"].as_object () is Some seen =
+    st.seen := ((seen.iter ()).map (\(k, list) -> (k.clone (), strings_of list))).collect ()
+  st.said := (strings_of (&v["said"])).into_iter ().collect ()
+  st
+
+strings_of : &Value -> Vec String
+strings_of v = (((v.as_array ()).map_or (Vec::new ()) (\a -> a.clone ())).into_iter ().filter_map (\x -> x.as_str ().map (\s -> s.to_string ()))).collect ()
+
+pub to_json : &State -> String
+to_json st =
+  mut seen = Map::new ()
+  mut it = st.seen.iter ()
+  loop
+    Some (k, list) = it.next () else break
+    seen.insert (k.clone ()) (Value::from (list.clone ()))
+  mut outer = Map::new ()
+  outer.insert ("seen".to_string ()) (Value::Object seen)
+  outer.insert ("said".to_string ()) (Value::from ((st.said.iter ()).cloned ().collect () : Vec String))
+  (Value::Object outer).to_string ()
+
+-- The state file of the repository at `root`, under `dir`.
+pub state_file : &str -> &str -> String
+state_file dir root = "{dir}/{key root}.json"
+
+-- Where the hook's background runs leave their reports.
+pub done_dir : &str -> &str -> String
+done_dir dir root = "{dir}/{key root}.done"
+
+key : &str -> String
+key root = root.replace '/' "%"
+
+-- The diagnostics on lines that changed (every line with `all`), sorted, once each.
+pub on_changed : Vec Diag -> &BTreeMap String Lines -> bool -> Vec Diag
+on_changed found changed all =
+  mut kept = ((found.into_iter ()).filter (\d -> all || (changed.get (&d.path)).is_some_and (\l -> touches l d.line))).collect () : Vec Diag
+  kept.sort ()
+  kept.dedup ()
+  kept
+
+-- The diagnostics in files that changed, on any line.
+pub in_files : Vec Diag -> &BTreeMap String Lines -> Vec Diag
+in_files found changed = ((found.into_iter ()).filter (\d -> changed.contains_key (&d.path))).collect ()
+
+-- The diagnostics not seen in the previous run of `checked`, and the state
+-- after this one. A text seen twice before is new the third time.
+pub fresh : &State -> &[String] -> Vec Diag -> (Vec Diag, State)
+fresh before checked found =
+  mut next = before.clone ()
+  mut left = before.seen.clone ()
+  mut current = BTreeMap::new () : BTreeMap String (Vec String)
+  mut new = Vec::new () : Vec Diag
+  mut it = found.into_iter ()
+  loop
+    Some d = it.next () else break
+    (current.entry (d.path.clone ())).or_default ().push (d.text.clone ())
+    known = (left.get_mut (&d.path)).and_then (\l -> (l.iter ().position (\t -> *t == d.text)).map (\i -> l.remove i))
+    | known.is_none () = new.push d
+  mut paths = checked.iter ()
+  loop
+    Some p = paths.next () else break
+    | current.remove p is Some texts = next.seen.insert (p.clone ()) texts
+    | _                             = next.seen.remove p
+  (new, next)
+
+-- What a missing checker leaves unchecked, said once per repository.
+pub notes : &State -> &BTreeSet String -> (Vec String, State)
+notes before missing =
+  mut next = before.clone ()
+  mut out = Vec::new () : Vec String
+  mut it = missing.iter ()
+  loop
+    Some tool = it.next () else break
+    | !(before.said.contains tool) =
+      out.push ("vcheck: {tool} is not available; what it checks is skipped (said once)")
+      next.said.insert (tool.clone ())
+  (out, next)
+
+-- The report: the notes, then `path:line: text` (paths relative to `root`),
+-- at most CAP of them and a count of the rest.
+pub render : &str -> &[String] -> &[Diag] -> String
+render root said found =
+  mut out = String::new ()
+  mut ns = said.iter ()
+  loop
+    Some n = ns.next () else break
+    out.push_str (&n)
+    out.push '\n'
+  mut ds = (found.iter ()).take CAP
+  loop
+    Some d = ds.next () else break
+    path = relative root (&d.path)
+    out.push_str (&"{path}:{d.line}: {d.text}\n")
+  | found.len () > CAP =
+    more = found.len () - CAP
+    out.push_str (&"vcheck: {more} more; vcheck --all PATH lists every one\n")
+  out
+
+pub relative : &str -> &str -> String
+relative root path =
+  prefix = "{root}/"
+  ((path.strip_prefix (&prefix)).unwrap_or path).to_string ()
+
+@cfg test
+d : &str -> u32 -> &str -> Diag
+d path line text = Diag {
+  path = path.to_string (),
+  line,
+  text = text.to_string (),
+}
+
+@cfg test
+strings : &[&str] -> Vec String
+strings xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+test "the state round-trips, and garbage is a first run"
+  mut st = State::default ()
+  st.seen.insert ("/r/a.rs".to_string ()) (strings (&["error: x", "warning: y"]))
+  st.said.insert ("ruff".to_string ())
+  assert_eq! \-> from_json (&to_json (&st)) \-> st
+  assert_eq! \-> from_json "not json" \-> State::default ()
+  assert_eq! \-> from_json "[]" \-> State::default ()
+  assert_eq! \-> state_file "/s" "/r/x" \-> "/s/%r%x.json"
+  assert_eq! \-> done_dir "/s" "/r/x" \-> "/s/%r%x.done"
+
+test "only changed lines, sorted and once"
+  mut changed = BTreeMap::new ()
+  changed.insert ("/r/a.rs".to_string ()) (Lines::Only ([3].into_iter ().collect ()))
+  changed.insert ("/r/n.sh".to_string ()) Lines::Whole
+  found = [d "/r/n.sh" 9 "w", d "/r/a.rs" 3 "e", d "/r/a.rs" 4 "f", d "/r/other.rs" 1 "g", d "/r/a.rs" 3 "e"].to_vec ()
+  assert_eq! \-> on_changed (found.clone ()) (&changed) false \-> [d "/r/a.rs" 3 "e", d "/r/n.sh" 9 "w"].to_vec ()
+  assert_eq! \-> (on_changed found (&changed) true).len () \-> 4
+
+test "new is what the previous run of that file did not have"
+  first = State::default ()
+  checked = strings (&["/r/a.rs", "/r/b.rs"])
+  (new, st) = fresh (&first) (&checked) ([d "/r/a.rs" 3 "e", d "/r/a.rs" 9 "e"].to_vec ())
+  assert_eq! \-> new.len () \-> 2
+  -- Moved down a line, and one more like it: only the third is new.
+  (again, st2) = fresh (&st) (&checked) ([d "/r/a.rs" 4 "e", d "/r/a.rs" 10 "e", d "/r/a.rs" 11 "e"].to_vec ())
+  assert_eq! \-> again \-> [d "/r/a.rs" 11 "e"].to_vec ()
+  -- Fixed: forgotten, so it is new when it comes back.
+  (none, st3) = fresh (&st2) (&checked) (Vec::new ())
+  assert! \-> none.is_empty ()
+  assert! \-> st3.seen.is_empty ()
+  (back, _) = fresh (&st3) (&checked) ([d "/r/a.rs" 4 "e"].to_vec ())
+  assert_eq! \-> back.len () \-> 1
+  -- A file not checked this time keeps what was seen in it.
+  (_, kept) = fresh (&st2) (&strings (&["/r/b.rs"])) (Vec::new ())
+  assert_eq! \-> kept.seen.get "/r/a.rs" \-> Some (&strings (&["e", "e", "e"]))
+
+test "a missing checker is said once"
+  missing = (["ruff".to_string ()].into_iter ()).collect () : BTreeSet String
+  (said, st) = notes (&State::default ()) (&missing)
+  assert_eq! \-> said \-> strings (&["vcheck: ruff is not available; what it checks is skipped (said once)"])
+  (again, _) = notes (&st) (&missing)
+  assert! \-> again.is_empty ()
+
+test "the report: notes, relative paths, a cap"
+  one = render "/r" (&strings (&["note"])) (&[d "/r/src/a.rs" 3 "error: e [E1]", d "/elsewhere/b.nix" 1 "warning: w"])
+  assert_eq! \-> one \-> "note\nsrc/a.rs:3: error: e [E1]\n/elsewhere/b.nix:1: warning: w\n"
+  many = ((0..25).map (\i -> d "/r/a.rs" i "e")).collect () : Vec Diag
+  text = render "/r" (&[]) (&many)
+  assert_eq! \-> text.lines ().count () \-> 21
+  assert! \-> text.ends_with "vcheck: 5 more; vcheck --all PATH lists every one\n" \-> "{text}"
+  assert_eq! \-> render "/r" (&[]) (&[]) \-> ""

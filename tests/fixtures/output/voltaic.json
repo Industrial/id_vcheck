@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E0308","column":19,"end_column":20,"end_line":15,"line":15,"message":"mismatched types","notes":[],"path":"src/cli.vlt","severity":"error"}],"other":[],"schema":1}

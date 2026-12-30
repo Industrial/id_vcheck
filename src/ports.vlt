@@ -7,6 +7,8 @@ import std::sync::Arc
 
 import id_effect::{Effect, HCons, HNil, Never, caps}
 
+import crate::checks::{Cmd, Output}
+
 -- Where text goes.
 pub class Printer
   print : &Self -> String -> Effect () Never
@@ -14,6 +16,26 @@ pub class Printer
 -- The status the program exits with.
 pub class Exiting
   exit : &Self -> u8 -> Effect () Never
+
+-- The machine: programs, files, stdin.
+pub class Machine
+  -- Run a program to its end; None when it could not be started.
+  run    : &Self -> Cmd -> Effect (Option Output) Never
+  -- Whether a program is on PATH.
+  which  : &Self -> String -> Effect bool Never
+  exists : &Self -> String -> Effect bool Never
+  read   : &Self -> String -> Effect (Option String) Never
+  -- Replace a file whole (its directory made first); a failure is not worth stopping for.
+  write  : &Self -> String -> String -> Effect () Never
+  remove : &Self -> String -> Effect () Never
+  -- The paths in a directory, sorted; none when it is not there.
+  list   : &Self -> String -> Effect (Vec String) Never
+  stdin  : &Self -> Effect String Never
+  -- A name no other run of this program uses.
+  stamp  : &Self -> Effect String Never
+  -- Start a program on its own, and wait for it up to `ms` milliseconds:
+  -- whether it ended in that time. It goes on running either way.
+  detach : &Self -> Cmd -> u64 -> Effect bool Never
 
 @derive Clone
 pub newtype Stdout = Stdout
@@ -27,7 +49,11 @@ pub newtype Stderr = Stderr
 pub newtype Exit = Exit
   pub inner (Arc (dyn Exiting + Send + Sync))
 
-pub type AppEnv = caps!(Stdout, Stderr, Exit)
+@derive Clone
+pub newtype System = System
+  pub inner (Arc (dyn Machine + Send + Sync))
 
-pub env : Stdout -> Stderr -> Exit -> AppEnv
-env out err exit = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) HNil))
+pub type AppEnv = caps!(Stdout, Stderr, Exit, System)
+
+pub env : Stdout -> Stderr -> Exit -> System -> AppEnv
+env out err exit sys = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) (HCons (Arc::new sys) HNil)))
